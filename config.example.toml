@@ -1,0 +1,36 @@
+group = "123456"
+workdir = "/var/lib/group-chat-work"
+summary_time = "05:00"
+
+[classifier]
+base_url = "https://api.openai.com/v1"
+model = "gpt-6-luna"
+
+[agents.gpt]
+name = "月堇"
+aliases = ["GPT", "ChatGPT", "月堇酱"]
+model = "gpt-6.2-sol"
+effort = "medium"
+compact_tokens = 258000
+
+[agents.gemini]
+name = "哈基米"
+aliases = ["Gemini", "双子", "谷歌娘"]
+model = "gemini-4-hydrogen"
+probability = 0.1
+daily_handoff = true
+compact_tokens = 150000
+
+[agents.deepseek]
+name = "大肥鱼"
+aliases = ["DeepSeek", "深度求索", "鲸鱼", "小鲸鱼"]
+model = "deepseek-flash"
+
+[tools]
+terminal = ["gpt", "gemini", "deepseek"]
+search_web = ["gemini", "deepseek"]
+fetch_url = ["gemini", "deepseek"]
+view_image = ["gpt", "gemini", "deepseek"]
+generate_image = ["gpt", "gemini", "deepseek"]
+list_images = ["gpt", "gemini", "deepseek"]
+send_image = ["gpt", "gemini", "deepseek"]

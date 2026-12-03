@@ -1,0 +1,305 @@
+"""The gateway is the only writer. Delivery rows double as per-agent visibility grants."""
+
+import json
+import logging
+import random
+import sqlite3
+import time
+import uuid
+
+LOG = logging.getLogger(__name__)
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, mid TEXT UNIQUE NOT NULL, body TEXT NOT NULL, received REAL NOT NULL, human INTEGER NOT NULL, epoch INTEGER NOT NULL, system INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS audience(code TEXT,seq INTEGER REFERENCES events,priority INTEGER,sampled INTEGER DEFAULT 0,used INTEGER DEFAULT 0, batch TEXT,PRIMARY KEY(code,seq));
+CREATE INDEX IF NOT EXISTS candidates ON audience(code,used,batch,seq);
+CREATE TABLE IF NOT EXISTS cadence(code TEXT PRIMARY KEY, last REAL DEFAULT 0, last_arrival REAL DEFAULT 0, segment INTEGER DEFAULT 0, silences INTEGER DEFAULT 0, until REAL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,code TEXT NOT NULL,status TEXT NOT NULL,epoch INTEGER,segment INTEGER,priority INTEGER,caused_by_ai INTEGER, visible INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS chain(singleton INTEGER PRIMARY KEY CHECK(singleton=1),epoch INTEGER,hops INTEGER);
+INSERT OR IGNORE INTO chain VALUES(1,0,0);
+CREATE TABLE IF NOT EXISTS sends(op TEXT PRIMARY KEY,code TEXT NOT NULL,status TEXT NOT NULL,mid TEXT);
+CREATE TABLE IF NOT EXISTS commands(code TEXT,seq INTEGER,command TEXT,PRIMARY KEY(code,seq));
+CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,digest TEXT,path TEXT,kind TEXT,blocked INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS reviews(endpoint TEXT,digest TEXT,blocked INTEGER,PRIMARY KEY(endpoint,digest));
+CREATE TABLE IF NOT EXISTS event_media(seq INTEGER,id TEXT,PRIMARY KEY(seq,id));
+"""
+
+
+def encode(x):
+    return json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+
+
+class Store:
+    def __init__(self, path, cfg):
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self.cfg = cfg
+        with self.db:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO cadence(code) VALUES(?)",
+                [(c,) for c in cfg.agents],
+            )
+        for c in cfg.agents:
+            self.disconnect(c)
+
+    def disconnect(self, code):
+        with self.db:
+            for t in self.db.execute(
+                "SELECT id,status FROM turns WHERE code=? AND status IN ('prepared','submitted')",
+                (code,),
+            ).fetchall():
+                if t["status"] == "prepared":
+                    self.db.execute(
+                        "UPDATE audience SET batch=NULL WHERE batch=?", (t["id"],)
+                    )
+                self.db.execute(
+                    "UPDATE turns SET status=? WHERE id=?",
+                    ("abandoned" if t["status"] == "prepared" else "unknown", t["id"]),
+                )
+            self.db.execute("DELETE FROM commands WHERE code=?", (code,))
+
+    def event(self, mid):
+        return self.db.execute(
+            "SELECT * FROM events WHERE mid=?", (str(mid),)
+        ).fetchone()
+
+    def visible(self, code, mid):
+        return self.db.execute(
+            "SELECT e.* FROM events e JOIN audience a USING(seq) WHERE a.code=? AND e.mid=? AND e.system=0",
+            (code, str(mid)),
+        ).fetchone()
+
+    def record(
+        self,
+        body,
+        audience,
+        *,
+        human,
+        can_reset=False,
+        epoch=None,
+        system=False,
+        received=None,
+    ):
+        now = time.time() if received is None else received
+        with self.db:
+            if self.event(body["id"]):
+                return None
+            if human and can_reset:
+                self.db.execute("UPDATE chain SET epoch=epoch+1,hops=0")
+            if epoch is None:
+                epoch = self.db.execute("SELECT epoch FROM chain").fetchone()[0]
+            seq = self.db.execute(
+                "INSERT INTO events(mid,body,received,human,epoch,system) VALUES(?,?,?,?,?,?)",
+                (body["id"], encode(body), now, human, epoch, system),
+            ).lastrowid
+            for item in body.get("content", []):
+                if isinstance(item, dict) and "media" in item:
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO event_media VALUES(?,?)",
+                        (seq, item["media"]),
+                    )
+            for code, p in audience.items():
+                self.db.execute(
+                    "INSERT INTO audience(code,seq,priority) VALUES(?,?,?)",
+                    (code, seq, p),
+                )
+                if p > 0:
+                    self.db.execute(
+                        "UPDATE cadence SET segment=segment+(?-last_arrival>?),silences=CASE WHEN ?-last_arrival>? THEN 0 ELSE silences END,until=CASE WHEN ?-last_arrival>? THEN 0 ELSE until END,last_arrival=? WHERE code=?",
+                        (
+                            now,
+                            self.cfg.gap,
+                            now,
+                            self.cfg.gap,
+                            now,
+                            self.cfg.gap,
+                            now,
+                            code,
+                        ),
+                    )
+                self.db.execute(
+                    "UPDATE audience SET used=1 WHERE code=? AND seq IN (SELECT seq FROM audience WHERE code=? AND used=0 AND batch IS NULL AND priority<=1 ORDER BY seq DESC LIMIT -1 OFFSET ?)",
+                    (code, code, self.cfg.limit),
+                )
+            return seq
+
+    def project(self, code, row, batch_ids=()):
+        body = json.loads(row["body"])
+        if body.get("reply"):
+            mid = body["reply"]
+            quoted = self.visible(code, mid)
+            if not quoted:
+                body["reply"] = {"id": mid, "unavailable": True}
+            elif mid in batch_ids:
+                body["reply"] = {"id": mid}
+            else:
+                other = json.loads(quoted["body"])
+                other.pop("reply", None)
+                body["reply"] = other
+        return body
+
+    def feedback(self, code, visible, now):
+        count = (
+            0
+            if visible
+            else self.db.execute(
+                "SELECT silences FROM cadence WHERE code=?", (code,)
+            ).fetchone()[0]
+            + 1
+        )
+        delay = min(300, 60 * 2 ** min(3, count - 2)) if count >= 2 else 0
+        self.db.execute(
+            "UPDATE cadence SET silences=?,until=? WHERE code=?",
+            (count, now + delay if delay else 0, code),
+        )
+
+    def claim(self, code, now=None):
+        now = time.time() if now is None else now
+        with self.db:
+            if self.db.execute(
+                "SELECT 1 FROM turns WHERE code=? AND status IN ('prepared','submitted')",
+                (code,),
+            ).fetchone():
+                return None
+            state = self.db.execute(
+                "SELECT * FROM cadence WHERE code=?", (code,)
+            ).fetchone()
+            rows = self.db.execute(
+                "SELECT e.*,a.priority,a.sampled FROM audience a JOIN events e USING(seq) WHERE code=? AND used=0 AND batch IS NULL AND (priority>0 OR received>=?) ORDER BY seq",
+                (code, now - 14 * 86400),
+            ).fetchall()
+            fresh = [r for r in rows if r["priority"] and not r["sampled"]]
+            if not fresh:
+                return None
+            priority = max(r["priority"] for r in rows)
+            deadline = min(
+                r["received"] + (1 if r["priority"] > 1 else 15) for r in fresh
+            )
+            if priority < 2:
+                deadline = max(
+                    deadline, state["last"] + self.cfg.interval, state["until"]
+                )
+            if now < deadline:
+                return None
+            if priority < 2 and random.random() >= self.cfg.agents[code].probability:
+                self.db.execute(
+                    "UPDATE audience SET sampled=1 WHERE code=? AND used=0 AND batch IS NULL AND priority>0",
+                    (code,),
+                )
+                self.db.execute("UPDATE cadence SET last=? WHERE code=?", (now, code))
+                self.feedback(code, False, now)
+                LOG.info(
+                    "ordinary sample missed agent=%s candidate_count=%d",
+                    code,
+                    len(rows),
+                )
+                return None
+            epoch, hops = self.db.execute("SELECT epoch,hops FROM chain").fetchone()
+            causal = [r for r in fresh if r["epoch"] == epoch]
+            peer_only = not any(r["human"] for r in causal)
+            if not causal or (peer_only and hops >= 3):
+                self.db.execute(
+                    "UPDATE audience SET sampled=1,priority=0 WHERE code=? AND used=0 AND batch IS NULL AND priority>0",
+                    (code,),
+                )
+                LOG.info(
+                    "peer trigger suppressed agent=%s epoch=%s hops=%s",
+                    code,
+                    epoch,
+                    hops,
+                )
+                return None
+            batch = uuid.uuid4().hex
+            self.db.execute(
+                "INSERT INTO turns(id,code,status,epoch,segment,priority,caused_by_ai) VALUES(?,?,'prepared',?,?,?,?)",
+                (batch, code, epoch, state["segment"], priority, peer_only),
+            )
+            self.db.executemany(
+                "UPDATE audience SET batch=? WHERE code=? AND seq=?",
+                [(batch, code, r["seq"]) for r in rows],
+            )
+            ids = {r["mid"] for r in rows}
+            return dict(
+                id=batch,
+                epoch=epoch,
+                required=priority == 3,
+                direct=priority > 1,
+                messages=[self.project(code, r, ids) for r in rows],
+            )
+
+    def begin(self, code, batch):
+        with self.db:
+            t = self.db.execute(
+                "SELECT * FROM turns WHERE id=? AND code=? AND status='prepared'",
+                (batch, code),
+            ).fetchone()
+            if not t:
+                return False
+            if (
+                t["caused_by_ai"]
+                and not self.db.execute(
+                    "UPDATE chain SET hops=hops+1 WHERE epoch=? AND hops<3",
+                    (t["epoch"],),
+                ).rowcount
+            ):
+                LOG.info(
+                    "peer trigger suppressed at submit agent=%s epoch=%s",
+                    code,
+                    t["epoch"],
+                )
+                self.db.execute(
+                    "UPDATE audience SET sampled=1,priority=0,batch=NULL WHERE batch=?",
+                    (batch,),
+                )
+                self.db.execute(
+                    "UPDATE turns SET status='suppressed' WHERE id=?", (batch,)
+                )
+                return False
+            self.db.execute("UPDATE turns SET status='submitted' WHERE id=?", (batch,))
+            self.db.execute("UPDATE audience SET used=1 WHERE batch=?", (batch,))
+            if t["priority"] == 1:
+                self.db.execute(
+                    "UPDATE cadence SET last=? WHERE code=?", (time.time(), code)
+                )
+            return True
+
+    def turn(self, code, batch):
+        t = self.db.execute(
+            "SELECT * FROM turns WHERE code=? AND id=? AND status='submitted'",
+            (code, batch),
+        ).fetchone()
+        if not t:
+            raise ValueError("Turn is no longer active")
+        return t
+
+    def finish(self, code, batch, status):
+        if status not in {"completed", "failed", "canceled"}:
+            raise ValueError("Invalid turn result")
+        with self.db:
+            t = self.turn(code, batch)
+            self.db.execute("UPDATE turns SET status=? WHERE id=?", (status, batch))
+            segment = self.db.execute(
+                "SELECT segment FROM cadence WHERE code=?", (code,)
+            ).fetchone()[0]
+            if (
+                status == "completed"
+                and segment == t["segment"]
+                and (t["visible"] or t["priority"] == 1)
+            ):
+                self.feedback(code, bool(t["visible"]), time.time())
+
+    def cancel(self, code, cutoff):
+        with self.db:
+            self.db.execute(
+                "UPDATE turns SET status='canceled' WHERE code=? AND status IN ('prepared','submitted')",
+                (code,),
+            )
+            self.db.execute(
+                "UPDATE audience SET used=1 WHERE code=? AND seq<=?", (code, cutoff)
+            )
+            self.db.execute(
+                "UPDATE cadence SET silences=0,until=0 WHERE code=?", (code,)
+            )

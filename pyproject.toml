@@ -1,0 +1,16 @@
+[project]
+name = "group-chat-agent"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = ["aiohttp>=3.12,<4", "pillow>=11,<13", "google-adk==2.15.1", "aiosqlite>=0.21", "pydantic-ai-slim[openai]>=1", "openai-codex==0.170.0"]
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+[tool.setuptools]
+packages = ["group_chat","group_chat.backends"]
+py-modules = ["image_assets"]
+[tool.setuptools.package-data]
+group_chat = ["faces.json","assets/stickers/*/*","assets/pics/*","assets/skills/**/*"]
+[project.scripts]
+group-chat-gateway = "group_chat.gateway:main"
+group-chat-worker = "group_chat.worker:main"
