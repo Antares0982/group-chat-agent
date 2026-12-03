@@ -92,6 +92,35 @@ class GatewayBehavior(IsolatedAsyncioTestCase):
             dict(a=2, b=1, c=1),
         )
 
+    async def test_sticker_keeps_virtual_sender_and_quote_owner(self):
+        self.store.record(
+            {
+                "id": "7",
+                "content": ["hi"],
+                "sender": {"kind": "user", "id": "8", "name": "U"},
+            },
+            {"a": 3},
+            human=True,
+            can_reset=True,
+            received=1,
+        )
+        batch = self.store.claim("a", 10)["id"]
+        self.assertTrue(self.store.begin("a", batch))
+        self.bot.call.return_value = {"message_id": 89}
+        await self.gateway.outgoing(
+            "a", batch, "sticker", [], quote="7", media=(b"sticker", "sticker")
+        )
+        parts = self.bot.call.await_args.args[1]["message"]
+        self.assertEqual([s["type"] for s in parts], ["reply", "image"])
+        self.assertEqual(
+            self.store.project("b", self.store.event("89"))["sender"]["code"], "a"
+        )
+        self.bot.call.return_value = {"message_id": 90}
+        await self.gateway.outgoing("a", batch, "image", [], media=(b"image", "image"))
+        self.assertEqual(
+            self.bot.call.await_args.args[1]["message"][0]["data"]["text"], "A：\n"
+        )
+
     async def test_moderation_shared_and_quarantine(self):
         buf = io.BytesIO()
         Image.new("RGB", (4, 4)).save(buf, format="PNG")

@@ -29,7 +29,11 @@ class Gateway(Router):
         if op == "finish":
             return self.store.finish(code, p["batch"], p["status"])
         if op == "notice":
-            await self.notice(self.cfg.agents[code].name, p["text"][:4500])
+            await self.notice(
+                self.cfg.agents[code].name,
+                p["text"][:4500],
+                before_send=lambda: self.ensure_worker(code),
+            )
             return
         t = self.store.turn(code, p["batch"])
         if op == "reminder":
@@ -45,10 +49,6 @@ class Gateway(Router):
                     "group_id": int(self.cfg.group),
                     "message": [
                         {
-                            "type": "text",
-                            "data": {"text": self.cfg.agents[code].name + "：\n"},
-                        },
-                        {
                             "type": "image",
                             "data": {
                                 "file": "base64://" + base64.b64encode(data).decode(),
@@ -57,6 +57,7 @@ class Gateway(Router):
                         },
                     ],
                 },
+                before_send=lambda: self.ensure_worker(code, p["batch"]),
             )
             return
         if op == "media":
@@ -125,6 +126,7 @@ class Gateway(Router):
         ws = web.WebSocketResponse(max_msg_size=MAX_FRAME, heartbeat=20)
         await ws.prepare(req)
         self.online[code] = ws
+        self.transports[code] = req.transport
         LOG.info("worker connected agent=%s", code)
         try:
             async for msg in ws:
@@ -151,6 +153,7 @@ class Gateway(Router):
                     )
         finally:
             LOG.info("worker disconnected agent=%s", code)
+            self.transports.pop(code, None)
             self.online.pop(code, None)
             self.store.disconnect(code)
         return ws
@@ -170,6 +173,13 @@ async def run():
     cfg.socket.unlink(missing_ok=True)
     await web.UnixSite(runner, str(cfg.socket)).start()
     os.chmod(cfg.socket, 0o660)
+    notify = os.environ.get("NOTIFY_SOCKET")
+    if notify:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(
+                b"READY=1",
+                notify.replace("@", "\0", 1) if notify.startswith("@") else notify,
+            )
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)

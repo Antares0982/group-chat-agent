@@ -171,7 +171,8 @@ async def terminal(command: str) -> dict:
         "--clearenv",
         "--cap-drop",
         "ALL",
-        "--proc",
+        # An empty /proc keeps the shell offline and compatible with systemd proc protections.
+        "--dir",
         "/proc",
         "--dev",
         "/dev",

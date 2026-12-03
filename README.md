@@ -8,6 +8,8 @@ The flake exports a NixOS module and a Python 3.13 package. Start with `config.e
 
 The units are `group-chat-gateway.service`, `group-chat-gpt.service`, `group-chat-gemini.service` and `group-chat-deepseek.service`. Stopping a worker disconnects its queue. A later quote of a message received during downtime exposes only its message ID. A handoff retains work files and learned memories.
 
+The QQ gateway sends one message at a time and waits one second after its receipt before sending the next. Text and ordinary images carry the configured sender name. Stickers keep their author and reply attribution in the gateway ledger.
+
 Use `/help <name>` with an account mention or reply to the worker to see its commands. Configure sticker packs independently in `group_chat/assets/stickers/<code>/sticker_config.json`; a JSON null maps a mood to no attachment.
 
 ## Migration

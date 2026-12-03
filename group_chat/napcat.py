@@ -58,8 +58,26 @@ class OneBot:
         self.settings = settings
         self.ws = None
         self.pending = {}
+        # asyncio.Lock queues waiters FIFO, including concurrent workers and notices.
+        self._send_queue = asyncio.Lock()
+        self._next_send = 0.0
 
-    async def call(self, action, params):
+    async def call(self, action, params, *, before_send=None):
+        if action not in {"send_group_msg", "send_msg", "send_private_msg"}:
+            return await self._request(action, params)
+        async with self._send_queue:
+            loop = asyncio.get_running_loop()
+            delay = self._next_send - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if before_send is not None:
+                before_send()
+            try:
+                return await self._request(action, params)
+            finally:
+                self._next_send = loop.time() + 1.0
+
+    async def _request(self, action, params):
         ws = self.ws
         if ws is None or ws.closed:
             raise ConnectionError("NapCat disconnected")

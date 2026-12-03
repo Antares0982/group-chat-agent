@@ -26,6 +26,7 @@ class Router:
         self.cfg, self.store, self.bot = cfg, store, bot
         self.media = Media(root / "media", store, bot, cfg.moderation)
         self.online = {}
+        self.transports = {}
         self.queue = asyncio.Queue()
         self.self_id = None
         self.member_cache = {}
@@ -229,11 +230,9 @@ class Router:
         if quoted and not quoted["system"]:
             owner = json.loads(quoted["body"])["sender"].get("code")
         text = "".join(x for x in body["content"] if isinstance(x, str))
-        op = (
-            command(text, owner, self.cfg.agents)
-            if (real_at or owner) and not assets
-            else None
-        )
+        op = command(text, owner, self.cfg.agents) if not assets else None
+        if op and not (real_at or owner or op[0]):
+            op = None
         if op:
             target, request = op
             seq = self.store.record(
@@ -300,13 +299,26 @@ class Router:
             received=arrived,
         )
 
-    async def notice(self, name, text):
+    def ensure_worker(self, code, batch=None):
+        peer = self.online.get(code)
+        transport = self.transports.get(code)
+        if (
+            peer is None
+            or getattr(peer, "closed", False)
+            or (transport and transport.is_closing())
+        ):
+            raise ConnectionError("Worker disconnected")
+        if batch is not None:
+            self.store.turn(code, batch)
+
+    async def notice(self, name, text, *, before_send=None):
         await self.bot.call(
             "send_group_msg",
             {
                 "group_id": int(self.cfg.group),
                 "message": [{"type": "text", "data": {"text": name + "：\n" + text}}],
             },
+            before_send=before_send,
         )
 
     async def outgoing(self, code, batch, op, parts, quote=None, media=None):
@@ -315,7 +327,8 @@ class Router:
             raise ValueError("不能引用这条消息")
         label = self.cfg.agents[code].name
         seg = [{"type": "reply", "data": {"id": quote}}] if quote else []
-        seg.append({"type": "text", "data": {"text": label + "：\n"}})
+        if media is None or media[1] != "sticker":
+            seg.append({"type": "text", "data": {"text": label + "：\n"}})
         content = []
         targets = set()
         for k, v in parts:
@@ -381,7 +394,9 @@ class Router:
             ).rowcount:
                 raise ValueError("发送已尝试，结果可能未知")
         receipt = await self.bot.call(
-            "send_group_msg", {"group_id": int(self.cfg.group), "message": seg}
+            "send_group_msg",
+            {"group_id": int(self.cfg.group), "message": seg},
+            before_send=lambda: self.ensure_worker(code, batch),
         )
         mid = str(receipt["message_id"])
         body = {

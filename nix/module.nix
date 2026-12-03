@@ -70,7 +70,7 @@ let
     } cfg.codexSettings
   );
   prep = pkgs.writeText "group-chat-workdirs.py" ''
-    import os, pwd, sys, tomllib
+    import json, os, pwd, subprocess, sys
     from pathlib import Path
     from group_chat.config import Config
     cfg = Config.load()
@@ -85,6 +85,18 @@ let
         if path.is_symlink(): raise ValueError("Unsafe agent workspace")
         user = pwd.getpwnam("group-chat-"+code)
         os.chown(path,user.pw_uid,user.pw_gid)
+    # Only the selected GPT leaf is mounted into its private systemd root.
+    # The parent directories there can be enumerated by Codex's filesystem sandbox.
+    overrides = Path("/run/systemd/system/group-chat-gpt.service.d")
+    overrides.mkdir(parents=True, exist_ok=True)
+    mount_file = overrides / "60-workspace.conf"
+    source = str(group / "gpt").replace("%", "%%")
+    content = "[Service]\nBindPaths=" + json.dumps(source, ensure_ascii=False) + "\n"
+    if not mount_file.exists() or mount_file.read_text() != content:
+        temporary = mount_file.with_suffix(".new")
+        temporary.write_text(content)
+        temporary.replace(mount_file)
+        subprocess.run(["${pkgs.systemd}/bin/systemctl", "daemon-reload"], check=True)
   '';
   worker =
     code:
@@ -130,10 +142,12 @@ let
           // lib.optionalAttrs (code == "gpt") {
             RootDirectory = "/var/lib/group-chat-gpt-root";
             MountAPIVFS = true;
-            BindPaths = [
-              cfg.workspaceRoot
-              state
-            ];
+            BindPaths = [ state ];
+            CapabilityBoundingSet = "";
+            AmbientCapabilities = "";
+            ProtectKernelTunables = false;
+            RestrictNamespaces = "user mnt pid net ipc uts cgroup";
+            RestrictSUIDSGID = true;
             BindReadOnlyPaths = [
               "/nix/store"
               "/run/group-chat"
@@ -143,6 +157,7 @@ let
               "/etc/localtime"
               "${pkgs.bash}/bin/bash:/bin/sh"
               "${pkgs.coreutils}/bin/env:/usr/bin/env"
+              "${pkgs.emptyDirectory}:${state}/codex/tmp/arg0-linux"
               "${requirement}:/etc/codex/requirements.toml"
               "${codexConfig}:${state}/codex/config.toml"
             ]
@@ -222,6 +237,7 @@ in
         wants = [ "network-online.target" ];
         environment = cfg.environment;
         serviceConfig = service // {
+          Type = "notify";
           User = "group-chat-gateway";
           Group = "group-chat";
           RuntimeDirectory = "group-chat";
