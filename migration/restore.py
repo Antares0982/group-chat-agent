@@ -1,7 +1,6 @@
 """Rehearse or stage migration into a fresh directory; never change the input archive."""
 
 import argparse
-import base64
 import hashlib
 import json
 import os
@@ -9,7 +8,6 @@ from pathlib import Path
 import shutil
 import sqlite3
 from group_chat.config import Config
-from group_chat.media import image_preview
 from group_chat.store import Store, encode
 from group_chat.worker import State
 
@@ -26,27 +24,12 @@ def verify(root, manifest):
                     raise ValueError("Archive checksum failed")
 
 
-def restore(source, target, cfg, reviewed_stage=None):
+def restore(source, target, cfg):
     os.umask(0o077)
     manifest = json.loads((source / "manifest.json").read_text())
     if manifest["group"] != cfg.group:
         raise ValueError("Archive group mismatch")
     verify(source, manifest)
-    # Results from a rehearsal can be reused for bit-identical originals. The
-    # legacy verdict still has to match the currently configured endpoint.
-    cached = {}
-    if reviewed_stage:
-        db_path = reviewed_stage / "group-chat-gateway" / "gateway.sqlite"
-        with sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True) as warm:
-            for digest, path in warm.execute(
-                "SELECT digest,path FROM media WHERE kind='image' AND blocked=0 AND path IS NOT NULL"
-            ):
-                original = reviewed_stage / "group-chat-gateway" / "media" / path
-                if original.is_file():
-                    with original.open("rb") as stream:
-                        cached[hashlib.file_digest(stream, "sha256").hexdigest()] = (
-                            digest
-                        )
     target.mkdir(mode=0o700)
     gw = target / "group-chat-gateway"
     gw.mkdir()
@@ -100,20 +83,18 @@ def restore(source, target, cfg, reviewed_stage=None):
                 candidate = (work / r["path"]).resolve()
                 if candidate.is_relative_to(work) and candidate.is_file():
                     if kind in ("image", "unknown"):
-                        checksum = manifest["files"].get(
-                            str(candidate.relative_to(source.resolve()))
-                        )
-                        digest = cached.get(checksum)
-                        if not digest:
-                            preview, _ = image_preview(candidate.read_bytes())
-                            digest = hashlib.sha256(
-                                base64.b64decode(preview["data"])
-                            ).hexdigest()
-                        ok = db.execute(
-                            "SELECT 1 FROM moderation_results WHERE url=? AND digest=? AND flagged=0",
-                            (cfg.moderation, digest),
+                        verdict = db.execute(
+                            "SELECT i.digest FROM moderation_images i JOIN moderation_results r USING(url,digest) WHERE i.id=? AND i.url=? AND i.blocked=0 AND r.flagged=0",
+                            (r["id"], cfg.moderation),
                         ).fetchone()
-                        if not ok:
+                        if verdict:
+                            digest = verdict[0]
+                            with store.db:
+                                store.db.execute(
+                                    "INSERT INTO legacy_media_checks VALUES(?,?)",
+                                    (uid, digest),
+                                )
+                        else:
                             candidate = None
                     if candidate:
                         path = uid
@@ -262,6 +243,5 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("archive", type=Path)
     p.add_argument("target", type=Path)
-    p.add_argument("--reviewed-stage", type=Path)
     args = p.parse_args()
-    restore(args.archive, args.target, Config.load(), args.reviewed_stage)
+    restore(args.archive, args.target, Config.load())

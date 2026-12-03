@@ -140,11 +140,32 @@ class Media:
                     (mid,),
                 )
 
-    def read(self, code, mid):
-        row = self.db.execute(
-            "SELECT m.path FROM media m JOIN event_media v ON m.id=v.id JOIN audience a USING(seq) JOIN events e USING(seq) WHERE m.id=? AND a.code=? AND m.blocked=0 AND e.system=0 LIMIT 1",
-            (mid, code),
-        ).fetchone()
+    async def read(self, code, mid):
+        def visible():
+            return self.db.execute(
+                "SELECT m.path FROM media m JOIN event_media v ON m.id=v.id JOIN audience a USING(seq) JOIN events e USING(seq) WHERE m.id=? AND a.code=? AND m.blocked=0 AND e.system=0 LIMIT 1",
+                (mid, code),
+            ).fetchone()
+
+        row = visible()
         if not row or not row[0]:
             raise ValueError("Image unavailable")
-        return (self.root / row[0]).read_bytes()
+        data = await asyncio.to_thread((self.root / row[0]).read_bytes)
+        pending = self.db.execute(
+            "SELECT digest FROM legacy_media_checks WHERE id=?", (mid,)
+        ).fetchone()
+        if pending:
+            preview, _ = await asyncio.to_thread(image_preview, data)
+            actual = hashlib.sha256(base64.b64decode(preview["data"])).hexdigest()
+            verdict = self.db.execute(
+                "SELECT blocked FROM reviews WHERE endpoint=? AND digest=?",
+                (self.url, actual),
+            ).fetchone()
+            if actual != pending[0] or not verdict or verdict[0]:
+                self.quarantine([mid])
+                raise ValueError("Archived bytes do not match their moderation receipt")
+            with self.db:
+                self.db.execute("DELETE FROM legacy_media_checks WHERE id=?", (mid,))
+        if not visible():
+            raise ValueError("Image quarantined")
+        return data

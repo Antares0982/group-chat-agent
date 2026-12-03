@@ -116,7 +116,7 @@ class GatewayBehavior(IsolatedAsyncioTestCase):
         media.quarantine(["one"])
         self.assertFalse(self.store.begin("a", batch["id"]))
         with self.assertRaises(ValueError):
-            media.read("a", "one")
+            await media.read("a", "one")
 
     async def test_simultaneous_last_hop(self):
         self.store.db.execute("UPDATE chain SET hops=2,epoch=3")

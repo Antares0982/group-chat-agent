@@ -37,7 +37,7 @@ class Backend:
         }
         self.chat = Agent(
             self.model,
-            system_prompt=app.system,
+            instructions=app.system,
             tools=[
                 (view_image if k == "view_image" else REGISTRY[k])
                 for k in app.agent.tools
@@ -46,7 +46,7 @@ class Backend:
             model_settings=settings,
         )
         self.internal = Agent(
-            self.model, system_prompt=app.system, model_settings=settings
+            self.model, instructions=app.system, model_settings=settings
         )
         self.app.state.db.execute(
             "CREATE TABLE IF NOT EXISTS deepseek_history(sid TEXT PRIMARY KEY,messages BLOB)"

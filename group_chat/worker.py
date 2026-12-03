@@ -72,6 +72,9 @@ class Worker:
             + "\n你的表情："
             + encode(list(self.stickers))
         )
+        persona = credential("persona")
+        if persona.is_file():
+            self.system += "\n角色设定：\n" + persona.read_bytes().decode("utf-8")
         self.backend = importlib.import_module(
             "group_chat.backends." + self.agent.backend
         ).Backend(self)
@@ -86,10 +89,8 @@ class Worker:
         ]
 
     def snapshot(self):
-        persona = credential("persona")
         return encode(
             {
-                "应用设定": persona.read_text() if persona.is_file() else "",
                 "群设定": self.state.get("prompt", ""),
                 "群记忆": self.entries(),
                 "交接摘要": self.state.get("handoff", ""),
@@ -393,6 +394,11 @@ class Worker:
         due = datetime.combine(now.date(), self.cfg.summary_time)
         if due < now:
             due += timedelta(days=1)
+        saved_day = self.state.get("daily_saved")
+        if saved_day and saved_day != self.state.get("daily_done"):
+            due = datetime.combine(
+                datetime.fromisoformat(saved_day).date(), self.cfg.summary_time
+            )
         queued = []
         try:
             while not self.client.reader.done():

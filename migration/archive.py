@@ -242,6 +242,17 @@ def archive(group, out, codex, work, gemini):
     counts["gemini/gemini.sqlite"] = export(
         gemini / "gemini.sqlite", out / "gemini/gemini.sqlite", adk
     )
+    transcript = codex / "latest-transcript.md"
+    if transcript.is_file() and not transcript.is_symlink():
+        with transcript.open("rb") as stream:
+            prefix = stream.read(32768).decode("utf-8", errors="ignore")
+        try:
+            framed = prefix.split("## 请求定位", 1)[1].split("json\n", 1)[1]
+            metadata, _ = json.JSONDecoder().raw_decode(framed)
+        except (IndexError, ValueError):
+            metadata = {}
+        if metadata.get("thread") in roots:
+            shutil.copy2(transcript, out / "gpt/latest-transcript.md")
     manifest = {}
     for p in sorted(out.rglob("*")):
         if p.is_symlink():

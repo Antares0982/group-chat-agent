@@ -60,7 +60,7 @@ class Gateway(Router):
             )
             return
         if op == "media":
-            return base64.b64encode(self.media.read(code, p["id"])).decode()
+            return base64.b64encode(await self.media.read(code, p["id"])).decode()
         if op == "validate_quote":
             return bool(self.store.visible(code, p["mid"]))
         if op == "send":
