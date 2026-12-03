@@ -20,6 +20,15 @@ from ..tools import REGISTRY
 LOG = logging.getLogger(__name__)
 
 
+async def view_image(image_id: str):
+    """Open an image from the current group and return its file path and preview."""
+    result = await REGISTRY["view_image"](image_id)
+    preview = result.pop("preview")
+    data = base64.b64decode(preview["data"])
+    result["preview"] = types.Part.from_bytes(data=data, mime_type=preview["mimeType"])
+    return result
+
+
 class Backend:
     def __init__(self, app):
         self.app = app
@@ -40,7 +49,11 @@ class Backend:
             model=self.model,
             static_instruction=app.system,
             generate_content_config=self.config,
-            tools=[REGISTRY[k] for k in a.tools if k in REGISTRY],
+            tools=[
+                (view_image if k == "view_image" else REGISTRY[k])
+                for k in a.tools
+                if k in REGISTRY
+            ],
         )
         self.compaction = EventsCompactionConfig(
             token_threshold=a.compact_tokens,

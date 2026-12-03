@@ -26,12 +26,27 @@ def verify(root, manifest):
                     raise ValueError("Archive checksum failed")
 
 
-def restore(source, target, cfg):
+def restore(source, target, cfg, reviewed_stage=None):
     os.umask(0o077)
     manifest = json.loads((source / "manifest.json").read_text())
     if manifest["group"] != cfg.group:
         raise ValueError("Archive group mismatch")
     verify(source, manifest)
+    # Results from a rehearsal can be reused for bit-identical originals. The
+    # legacy verdict still has to match the currently configured endpoint.
+    cached = {}
+    if reviewed_stage:
+        db_path = reviewed_stage / "group-chat-gateway" / "gateway.sqlite"
+        with sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True) as warm:
+            for digest, path in warm.execute(
+                "SELECT digest,path FROM media WHERE kind='image' AND blocked=0 AND path IS NOT NULL"
+            ):
+                original = reviewed_stage / "group-chat-gateway" / "media" / path
+                if original.is_file():
+                    with original.open("rb") as stream:
+                        cached[hashlib.file_digest(stream, "sha256").hexdigest()] = (
+                            digest
+                        )
     target.mkdir(mode=0o700)
     gw = target / "group-chat-gateway"
     gw.mkdir()
@@ -53,10 +68,16 @@ def restore(source, target, cfg):
         for r in db.execute("SELECT id FROM moderation_messages WHERE flagged=1"):
             blocked.add(r[0].split(":", 2)[-1])
         for r in db.execute(
-            "SELECT id,body,own,created FROM group_messages ORDER BY sequence"
+            "SELECT id,body,message,own,created FROM group_messages ORDER BY sequence"
         ):
             b = json.loads(r["body"])
             mid = str(b["message_id"])
+            # The old serializer rendered native mentions as text. Recover their
+            # type from original segments, never by rewriting human text.
+            original = json.loads(r["message"]) if r["message"] else {}
+            for i, part in enumerate(original.get("parts", [])):
+                if i < len(b["content"]) and len(part) == 2 and part[0] == "at":
+                    b["content"][i] = {"at": str(part[1])}
             grants.setdefault(mid, set()).add(code)
             if r["own"]:
                 identities.update([str(b["sender_id"]), str(b["sender_name"])])
@@ -79,10 +100,15 @@ def restore(source, target, cfg):
                 candidate = (work / r["path"]).resolve()
                 if candidate.is_relative_to(work) and candidate.is_file():
                     if kind in ("image", "unknown"):
-                        preview, _ = image_preview(candidate.read_bytes())
-                        digest = hashlib.sha256(
-                            base64.b64decode(preview["data"])
-                        ).hexdigest()
+                        checksum = manifest["files"].get(
+                            str(candidate.relative_to(source.resolve()))
+                        )
+                        digest = cached.get(checksum)
+                        if not digest:
+                            preview, _ = image_preview(candidate.read_bytes())
+                            digest = hashlib.sha256(
+                                base64.b64decode(preview["data"])
+                            ).hexdigest()
                         ok = db.execute(
                             "SELECT 1 FROM moderation_results WHERE url=? AND digest=? AND flagged=0",
                             (cfg.moderation, digest),
@@ -236,5 +262,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("archive", type=Path)
     p.add_argument("target", type=Path)
+    p.add_argument("--reviewed-stage", type=Path)
     args = p.parse_args()
-    restore(args.archive, args.target, Config.load())
+    restore(args.archive, args.target, Config.load(), args.reviewed_stage)

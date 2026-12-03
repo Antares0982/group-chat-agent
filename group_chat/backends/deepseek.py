@@ -11,6 +11,19 @@ from ..tools import REGISTRY
 LOG = logging.getLogger(__name__)
 
 
+async def view_image(image_id: str):
+    """Open an image from the current group and return its file path and preview."""
+    result = await REGISTRY["view_image"](image_id)
+    preview = result.pop("preview")
+    data = base64.b64decode(preview["data"])
+    from pydantic_ai import ToolReturn
+
+    return ToolReturn(
+        return_value=result,
+        content=[BinaryContent(data=data, media_type=preview["mimeType"])],
+    )
+
+
 class Backend:
     def __init__(self, app):
         self.app = app
@@ -25,7 +38,11 @@ class Backend:
         self.chat = Agent(
             self.model,
             system_prompt=app.system,
-            tools=[REGISTRY[k] for k in app.agent.tools if k in REGISTRY],
+            tools=[
+                (view_image if k == "view_image" else REGISTRY[k])
+                for k in app.agent.tools
+                if k in REGISTRY
+            ],
             model_settings=settings,
         )
         self.internal = Agent(
@@ -77,8 +94,6 @@ class Backend:
             usage_limits=UsageLimits(request_limit=20),
         )
         usage = result.usage
-        if callable(usage):
-            usage = usage()
         LOG.info(
             "usage agent=%s input=%s cached=%s",
             self.app.agent.code,

@@ -83,9 +83,17 @@ class Media:
         ).fetchone()
         if item and item["blocked"]:
             return True
-        if item and item["path"] and (self.root / item["path"]).is_file():
-            return False
-        data = await self.bot.image(file)
+        cached = self.root / item["path"] if item and item["path"] else None
+        if cached and cached.is_file():
+            reviewed = self.db.execute(
+                "SELECT blocked FROM reviews WHERE endpoint=? AND digest=?",
+                (self.url, item["digest"]),
+            ).fetchone()
+            if kind != "image" or reviewed:
+                return bool(reviewed and reviewed[0])
+            data = cached.read_bytes()
+        else:
+            data = await self.bot.image(file)
         image_format(data)
         if kind == "image":
             preview, _ = await asyncio.to_thread(image_preview, data)

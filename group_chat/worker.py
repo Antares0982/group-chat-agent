@@ -100,9 +100,9 @@ class Worker:
         await self.client.call("notice", text=text)
 
     async def remind(self):
-        for seconds, msg in [(30, "还在处理中……"), (270, "仍在处理。")]:
+        for seconds, kind in [(30, "short"), (270, "long")]:
             await asyncio.sleep(seconds)
-            await self.notice(msg)
+            await self.client.call("reminder", batch=self.active["id"], kind=kind)
 
     async def deliver(self, raw):
         a = self.active
@@ -197,6 +197,12 @@ class Worker:
                 else:
                     status = "completed"
                     break
+            LOG.info(
+                "agent turn completed agent=%s batch=%s status=%s",
+                self.agent.code,
+                batch["id"],
+                status,
+            )
             self.state.put("turn_count", self.state.get("turn_count", 0) + 1)
             (self.state.root / "latest-transcript.md").write_text(
                 "# 最近群聊轮次\n\n" + encode(batch["messages"]) + "\n\n" + raw + "\n"
@@ -377,6 +383,12 @@ class Worker:
 
     async def run(self):
         await self.backend.start()
+        LOG.info(
+            "worker ready agent=%s model=%s stickers=%d",
+            self.agent.code,
+            self.agent.model,
+            len(self.stickers),
+        )
         now = datetime.now()
         due = datetime.combine(now.date(), self.cfg.summary_time)
         if due < now:

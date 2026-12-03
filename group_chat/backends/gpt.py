@@ -27,6 +27,8 @@ class Backend:
             'cli_auth_credentials_store="ephemeral"',
             'approval_policy="never"',
             'sandbox_mode="workspace-write"',
+            "features.shell_tool="
+            + ("true" if "terminal" in app.agent.tools else "false"),
             f"model_auto_compact_token_limit={app.agent.compact_tokens}",
             'model_auto_compact_token_limit_scope="total"',
             f'projects.{json.dumps(str(app.work))}.trust_level="trusted"',

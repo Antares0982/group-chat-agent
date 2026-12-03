@@ -82,6 +82,7 @@ class Store:
         epoch=None,
         system=False,
         received=None,
+        receipt=None,
     ):
         now = time.time() if received is None else received
         with self.db:
@@ -124,6 +125,12 @@ class Store:
                     "UPDATE audience SET used=1 WHERE code=? AND seq IN (SELECT seq FROM audience WHERE code=? AND used=0 AND batch IS NULL AND priority<=1 ORDER BY seq DESC LIMIT -1 OFFSET ?)",
                     (code, code, self.cfg.limit),
                 )
+            if receipt:
+                op, batch = receipt
+                self.db.execute(
+                    "UPDATE sends SET status='sent',mid=? WHERE op=?", (body["id"], op)
+                )
+                self.db.execute("UPDATE turns SET visible=1 WHERE id=?", (batch,))
             return seq
 
     def project(self, code, row, batch_ids=()):
@@ -237,6 +244,18 @@ class Store:
                 (batch, code),
             ).fetchone()
             if not t:
+                return False
+            contaminated = self.db.execute(
+                "SELECT 1 FROM audience a JOIN events e USING(seq) WHERE a.batch=? AND e.system=1 LIMIT 1",
+                (batch,),
+            ).fetchone()
+            if contaminated:
+                self.db.execute(
+                    "UPDATE audience SET batch=NULL WHERE batch=?", (batch,)
+                )
+                self.db.execute(
+                    "UPDATE turns SET status='quarantined' WHERE id=?", (batch,)
+                )
                 return False
             if (
                 t["caused_by_ai"]

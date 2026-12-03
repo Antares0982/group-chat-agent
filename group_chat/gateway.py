@@ -32,6 +32,33 @@ class Gateway(Router):
             await self.notice(self.cfg.agents[code].name, p["text"][:4500])
             return
         t = self.store.turn(code, p["batch"])
+        if op == "reminder":
+            from .config import ASSETS
+
+            name = {"short": "thinking_30s.png", "long": "thinking_too_long.png"}[
+                p["kind"]
+            ]
+            data = (ASSETS / "pics" / name).read_bytes()
+            await self.bot.call(
+                "send_group_msg",
+                {
+                    "group_id": int(self.cfg.group),
+                    "message": [
+                        {
+                            "type": "text",
+                            "data": {"text": self.cfg.agents[code].name + "：\n"},
+                        },
+                        {
+                            "type": "image",
+                            "data": {
+                                "file": "base64://" + base64.b64encode(data).decode(),
+                                "sub_type": 1,
+                            },
+                        },
+                    ],
+                },
+            )
+            return
         if op == "media":
             return base64.b64encode(self.media.read(code, p["id"])).decode()
         if op == "validate_quote":
@@ -98,6 +125,7 @@ class Gateway(Router):
         ws = web.WebSocketResponse(max_msg_size=MAX_FRAME, heartbeat=20)
         await ws.prepare(req)
         self.online[code] = ws
+        LOG.info("worker connected agent=%s", code)
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -122,6 +150,7 @@ class Gateway(Router):
                         }
                     )
         finally:
+            LOG.info("worker disconnected agent=%s", code)
             self.online.pop(code, None)
             self.store.disconnect(code)
         return ws

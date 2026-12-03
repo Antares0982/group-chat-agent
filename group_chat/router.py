@@ -363,6 +363,16 @@ class Router:
                     "INSERT OR IGNORE INTO media VALUES(?,?,?,?,0)",
                     (identifier, identifier, identifier, kind),
                 )
+        target = None
+        if quote:
+            target = json.loads(self.store.visible(code, quote)["body"])["sender"].get(
+                "code"
+            )
+            if target:
+                targets.add(target)
+        peers = self.online.copy()
+        if code not in peers or getattr(peers[code], "closed", False):
+            raise ConnectionError("Worker disconnected")
         self.store.turn(code, batch)
         with self.store.db:
             if not self.store.db.execute(
@@ -374,12 +384,6 @@ class Router:
             "send_group_msg", {"group_id": int(self.cfg.group), "message": seg}
         )
         mid = str(receipt["message_id"])
-        if quote:
-            target = json.loads(self.store.visible(code, quote)["body"])["sender"].get(
-                "code"
-            )
-            if target:
-                targets.add(target)
         body = {
             "id": mid,
             "sender": person(code, label),
@@ -388,18 +392,12 @@ class Router:
         }
         if quote:
             body["reply"] = quote
-        audience = (
-            {
-                c: (2 if c == target else 3) if c != code and c in targets else 0
-                for c in self.online
-            }
-            if quote
-            else {c: 3 if c != code and c in targets else 0 for c in self.online}
+        audience = {
+            c: (2 if c == target else 3) if c != code and c in targets else 0
+            for c, peer in peers.items()
+            if self.online.get(c) is peer
+        }
+        self.store.record(
+            body, audience, human=False, epoch=t["epoch"], receipt=(op, batch)
         )
-        self.store.record(body, audience, human=False, epoch=t["epoch"])
-        with self.store.db:
-            self.store.db.execute(
-                "UPDATE sends SET status='sent',mid=? WHERE op=?", (mid, op)
-            )
-            self.store.db.execute("UPDATE turns SET visible=1 WHERE id=?", (batch,))
         return mid

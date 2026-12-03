@@ -56,6 +56,11 @@ class Client:
         f = self.pending[seq] = asyncio.get_running_loop().create_future()
         try:
             await self.ws.send_json(dict(id=seq, action=action, params=params))
-            return await asyncio.wait_for(f, 90)
+            try:
+                return await asyncio.wait_for(f, 90)
+            except ValueError as exc:
+                if action == "send":
+                    raise RuntimeError("QQ delivery failed or outcome unknown") from exc
+                raise
         finally:
             self.pending.pop(seq, None)

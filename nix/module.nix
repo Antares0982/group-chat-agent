@@ -1,9 +1,18 @@
 self:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.services.group-chat-agent;
   app = cfg.package;
-  codes = [ "gpt" "gemini" "deepseek" ];
+  codes = [
+    "gpt"
+    "gemini"
+    "deepseek"
+  ];
   service = {
     Type = "exec";
     Restart = "on-failure";
@@ -23,20 +32,43 @@ let
   };
   runtime = pkgs.buildEnv {
     name = "group-chat-shell";
-    paths = with pkgs; [ bash coreutils findutils gnugrep gnused ripgrep git (python313.withPackages (p: [ p.pillow ])) ];
+    paths = with pkgs; [
+      bash
+      coreutils
+      findutils
+      gnugrep
+      gnused
+      ripgrep
+      git
+      (python313.withPackages (p: [ p.pillow ]))
+    ];
   };
   closure = pkgs.closureInfo { rootPaths = [ runtime ]; };
-  requirement = (pkgs.formats.toml {}).generate "group-codex-requirements.toml" {
+  requirement = (pkgs.formats.toml { }).generate "group-codex-requirements.toml" {
     allowed_approval_policies = [ "never" ];
-    allowed_sandbox_modes = [ "workspace-write" "read-only" ];
+    allowed_sandbox_modes = [
+      "workspace-write"
+      "read-only"
+    ];
     allow_login_shell = false;
-    permissions.filesystem.deny_read = [ "/var/lib/group-chat-gpt" "/run/group-chat" "/run/codex-auth" "/run/credentials" "/etc/group-chat-private" ];
+    permissions.filesystem.deny_read = [
+      "/var/lib/group-chat-gpt"
+      "/run/group-chat"
+      "/run/codex-auth"
+      "/run/credentials"
+      "/etc/group-chat-private"
+    ];
   };
-  codexConfig = (pkgs.formats.toml {}).generate "group-codex.toml" (lib.recursiveUpdate {
-    web_search = "live";
-    sandbox_workspace_write.network_access = true;
-    features = { shell_snapshot = false; retain_client_developer_messages = true; };
-  } cfg.codexSettings);
+  codexConfig = (pkgs.formats.toml { }).generate "group-codex.toml" (
+    lib.recursiveUpdate {
+      web_search = "live";
+      sandbox_workspace_write.network_access = true;
+      features = {
+        shell_snapshot = false;
+        retain_client_developer_messages = true;
+      };
+    } cfg.codexSettings
+  );
   prep = pkgs.writeText "group-chat-workdirs.py" ''
     import os, pwd, sys, tomllib
     from pathlib import Path
@@ -54,65 +86,119 @@ let
         user = pwd.getpwnam("group-chat-"+code)
         os.chown(path,user.pw_uid,user.pw_gid)
   '';
-  worker = code: let
-    user = "group-chat-${code}";
-    opts = cfg.credentials.${code} or {};
-    state = "/var/lib/${user}";
-  in {
-    name = user;
-    value = {
-      description = "QQ group chat worker (${code})";
-      after = [ "group-chat-gateway.service" "group-chat-workspaces.service" ];
-      requires = [ "group-chat-workspaces.service" ];
-      wants = [ "group-chat-gateway.service" ];
-      wantedBy = [ "multi-user.target" ];
-      path = [ runtime pkgs.bubblewrap pkgs.uv ] ++ cfg.extraPackages;
-      environment = cfg.environment // {
-        HOME = state;
-        GROUP_SHELL_CLOSURE = "${closure}/store-paths";
-        GROUP_SHELL_RUNTIME = "${runtime}";
-        SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-      };
-      serviceConfig = service // {
-        User = user;
-        Group = user;
-        StateDirectory = user;
-        Restart = "always";
-        ReadWritePaths = [ cfg.workspaceRoot ];
-        LoadCredential = [ "config:${cfg.configFile}" ] ++ lib.mapAttrsToList (k: v: "${k}:${v}") opts;
-        ExecStart = "${app}/bin/group-chat-worker ${code}";
-      } // lib.optionalAttrs (code == "gpt") {
-        RootDirectory = "/var/lib/group-chat-gpt-root";
-        MountAPIVFS = true;
-        BindPaths = [ cfg.workspaceRoot state ];
-        BindReadOnlyPaths = [
-          "/nix/store" "/run/group-chat" "/run/codex-auth" "/etc/resolv.conf" "/etc/hosts" "/etc/localtime"
-          "${pkgs.bash}/bin/bash:/bin/sh" "${pkgs.coreutils}/bin/env:/usr/bin/env"
-          "${requirement}:/etc/codex/requirements.toml" "${codexConfig}:${state}/codex/config.toml"
-        ] ++ cfg.codexMounts;
+  worker =
+    code:
+    let
+      user = "group-chat-${code}";
+      opts = cfg.credentials.${code} or { };
+      state = "/var/lib/${user}";
+    in
+    {
+      name = user;
+      value = {
+        description = "QQ group chat worker (${code})";
+        after = [
+          "group-chat-gateway.service"
+          "group-chat-workspaces.service"
+        ];
+        requires = [ "group-chat-workspaces.service" ];
+        wants = [ "group-chat-gateway.service" ];
+        wantedBy = [ "multi-user.target" ];
+        path = [
+          runtime
+          pkgs.bubblewrap
+          pkgs.uv
+        ]
+        ++ cfg.extraPackages;
+        environment = cfg.environment // {
+          HOME = state;
+          GROUP_SHELL_CLOSURE = "${closure}/store-paths";
+          GROUP_SHELL_RUNTIME = "${runtime}";
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+        };
+        serviceConfig =
+          service
+          // {
+            User = user;
+            Group = user;
+            StateDirectory = user;
+            Restart = "always";
+            ReadWritePaths = [ cfg.workspaceRoot ];
+            LoadCredential = [ "config:${cfg.configFile}" ] ++ lib.mapAttrsToList (k: v: "${k}:${v}") opts;
+            ExecStart = "${app}/bin/group-chat-worker ${code}";
+          }
+          // lib.optionalAttrs (code == "gpt") {
+            RootDirectory = "/var/lib/group-chat-gpt-root";
+            MountAPIVFS = true;
+            BindPaths = [
+              cfg.workspaceRoot
+              state
+            ];
+            BindReadOnlyPaths = [
+              "/nix/store"
+              "/run/group-chat"
+              "/run/codex-auth"
+              "/etc/resolv.conf"
+              "/etc/hosts"
+              "/etc/localtime"
+              "${pkgs.bash}/bin/bash:/bin/sh"
+              "${pkgs.coreutils}/bin/env:/usr/bin/env"
+              "${requirement}:/etc/codex/requirements.toml"
+              "${codexConfig}:${state}/codex/config.toml"
+            ]
+            ++ cfg.codexMounts;
+          };
       };
     };
-  };
-  mkStrings = default: lib.mkOption { type = lib.types.attrsOf lib.types.str; inherit default; };
-in {
+  mkStrings =
+    default:
+    lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      inherit default;
+    };
+in
+{
   options.services.group-chat-agent = {
     enable = lib.mkEnableOption "shared OneBot group chat gateway and independent workers";
-    package = lib.mkOption { type = lib.types.package; default = self.packages.${pkgs.stdenv.hostPlatform.system}.default; };
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+    };
     configFile = lib.mkOption { type = lib.types.str; };
-    workspaceRoot = lib.mkOption { type = lib.types.str; default = "/var/lib/group-chat-work"; };
-    credentials = lib.mkOption { type = lib.types.attrsOf (lib.types.attrsOf lib.types.str); default = {}; };
-    environment = mkStrings {};
-    codexSettings = lib.mkOption { type = (pkgs.formats.toml {}).type; default = {}; };
-    codexMounts = lib.mkOption { type = lib.types.listOf lib.types.str; default = []; };
-    extraPackages = lib.mkOption { type = lib.types.listOf lib.types.package; default = []; };
+    workspaceRoot = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/group-chat-work";
+    };
+    credentials = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.attrsOf lib.types.str);
+      default = { };
+    };
+    environment = mkStrings { };
+    codexSettings = lib.mkOption {
+      type = (pkgs.formats.toml { }).type;
+      default = { };
+    };
+    codexMounts = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+    };
+    extraPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+    };
   };
   config = lib.mkIf cfg.enable {
-    users.groups = lib.genAttrs ([ "group-chat" ] ++ map (c: "group-chat-${c}") codes) (_: {});
-    users.users = builtins.listToAttrs (map (code: { name = "group-chat-${code}"; value = {
-      isSystemUser = true;
-      group = if code == "gateway" then "group-chat" else "group-chat-${code}";
-      extraGroups = lib.optional (code != "gateway") "group-chat";
-    }; }) ([ "gateway" ] ++ codes));
+    users.groups = lib.genAttrs ([ "group-chat" ] ++ map (c: "group-chat-${c}") codes) (_: { });
+    users.users = builtins.listToAttrs (
+      map (code: {
+        name = "group-chat-${code}";
+        value = {
+          isSystemUser = true;
+          group = if code == "gateway" then "group-chat" else "group-chat-${code}";
+          extraGroups = lib.optional (code != "gateway") "group-chat";
+        };
+      }) ([ "gateway" ] ++ codes)
+    );
     systemd.tmpfiles.rules = [
       "d ${cfg.workspaceRoot} 0711 root root -"
       "d /var/lib/group-chat-gpt-root 0755 root root -"
@@ -122,7 +208,12 @@ in {
     systemd.services = {
       group-chat-workspaces = {
         description = "Create separate agent workspaces";
-        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; LoadCredential = "config:${cfg.configFile}"; ExecStart = "${app}/bin/python ${prep} ${cfg.workspaceRoot}"; };
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          LoadCredential = "config:${cfg.configFile}";
+          ExecStart = "${app}/bin/python ${prep} ${cfg.workspaceRoot}";
+        };
       };
       group-chat-gateway = {
         description = "QQ group chat OneBot gateway";
@@ -131,12 +222,19 @@ in {
         wants = [ "network-online.target" ];
         environment = cfg.environment;
         serviceConfig = service // {
-          User = "group-chat-gateway"; Group = "group-chat";
-          RuntimeDirectory = "group-chat"; RuntimeDirectoryMode = "0750"; StateDirectory = "group-chat-gateway";
-          LoadCredential = [ "config:${cfg.configFile}" ] ++ lib.mapAttrsToList (k:v: "${k}:${v}") cfg.credentials.gateway;
+          User = "group-chat-gateway";
+          Group = "group-chat";
+          RuntimeDirectory = "group-chat";
+          RuntimeDirectoryMode = "0750";
+          StateDirectory = "group-chat-gateway";
+          LoadCredential = [
+            "config:${cfg.configFile}"
+          ]
+          ++ lib.mapAttrsToList (k: v: "${k}:${v}") cfg.credentials.gateway;
           ExecStart = "${app}/bin/group-chat-gateway";
         };
       };
-    } // builtins.listToAttrs (map worker codes);
+    }
+    // builtins.listToAttrs (map worker codes);
   };
 }
