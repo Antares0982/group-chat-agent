@@ -14,10 +14,16 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.runners import Runner
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.genai import types
+
 from ..config import credential
-from ..tools import REGISTRY
+from ..tools import REGISTRY, tool_failure
 
 LOG = logging.getLogger(__name__)
+
+
+def on_tool_error(tool, args, tool_context, error):
+    if isinstance(error, Exception):
+        return {"error": tool_failure(tool.name, error)}
 
 
 async def view_image(image_id: str):
@@ -49,6 +55,7 @@ class Backend:
             model=self.model,
             static_instruction=app.system,
             generate_content_config=self.config,
+            on_tool_error_callback=on_tool_error,
             tools=[
                 (view_image if k == "view_image" else REGISTRY[k])
                 for k in a.tools

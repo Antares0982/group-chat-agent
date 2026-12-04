@@ -3,6 +3,7 @@ import base64
 import contextvars
 import hashlib
 import json
+import logging
 import os
 import signal
 import uuid
@@ -12,11 +13,35 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from image_assets import read_image, save_image
+
 from .config import credential
 from .image_api import image_request, request_image
 from .media import image_preview
 
 current = contextvars.ContextVar("group_chat_turn", default=None)
+LOG = logging.getLogger(__name__)
+
+
+def tool_failure(name, error):
+    turn = current.get()
+    status = error.status if isinstance(error, aiohttp.ClientResponseError) else None
+    LOG.warning(
+        "tool failed agent=%s batch=%s tool=%s error=%s http_status=%s",
+        turn.agent.code if turn else None,
+        turn.batch if turn else None,
+        name,
+        type(error).__name__,
+        status,
+    )
+    if status:
+        reason = f"工具服务返回 HTTP {status}"
+    elif isinstance(error, TimeoutError):
+        reason = "工具调用超时"
+    else:
+        reason = f"工具调用失败（{type(error).__name__}）"
+    if name in {"send_image", "generate_image"}:
+        reason += "。请勿自动重复提交，本次操作结果可能未知"
+    return reason
 
 
 class Tools:

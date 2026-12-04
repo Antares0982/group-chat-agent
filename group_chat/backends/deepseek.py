@@ -1,14 +1,21 @@
 import base64
 import logging
 import uuid
-from pydantic_ai import Agent, BinaryContent, ModelMessagesTypeAdapter
+
+from pydantic_ai import Agent, BinaryContent, ModelMessagesTypeAdapter, ToolFailed
+from pydantic_ai.capabilities import Hooks
 from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.usage import UsageLimits
+
 from ..config import credential
-from ..tools import REGISTRY
+from ..tools import REGISTRY, tool_failure
 
 LOG = logging.getLogger(__name__)
+
+
+def on_tool_error(ctx, *, call, tool_def, args, error):
+    raise ToolFailed(tool_failure(call.tool_name, error)) from error
 
 
 async def view_image(image_id: str):
@@ -38,6 +45,7 @@ class Backend:
         self.chat = Agent(
             self.model,
             instructions=app.system,
+            capabilities=[Hooks(tool_execute_error=on_tool_error)],
             tools=[
                 (view_image if k == "view_image" else REGISTRY[k])
                 for k in app.agent.tools
