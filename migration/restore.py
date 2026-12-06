@@ -200,9 +200,6 @@ def restore(source, target, cfg):
                     "INSERT OR IGNORE INTO sent VALUES(?,?)", (digest, path)
                 )
         if code == "gpt":
-            row = db.execute("SELECT prompt FROM group_prompts").fetchone()
-            if row:
-                state.put("prompt", scrub(row[0], code))
             row = db.execute("SELECT model FROM models").fetchone()
             if row:
                 state.put("model", row[0])

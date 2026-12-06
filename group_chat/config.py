@@ -17,7 +17,6 @@ class AgentConfig:
     model: str
     aliases: tuple[str, ...]
     tools: tuple[str, ...]
-    probability: float
     daily_handoff: bool
     pack: Path
     compact_tokens: int
@@ -52,9 +51,6 @@ class Config:
             name = row["name"]
             if not name.strip() or re.search(r"[\x00-\x1f：]", name):
                 raise ValueError("Invalid agent name")
-            prob = float(row.get("probability", 1))
-            if not 0 <= prob <= 1:
-                raise ValueError("Invalid probability")
             self.agents[code] = AgentConfig(
                 code,
                 name,
@@ -62,7 +58,6 @@ class Config:
                 row["model"],
                 tuple(row.get("aliases", ())),
                 tuple(sorted(k for k, v in acl.items() if code in v)),
-                prob,
                 row.get("daily_handoff", False),
                 Path(row.get("sticker_pack", ASSETS / "stickers" / code)),
                 int(row.get("compact_tokens", 150000)),

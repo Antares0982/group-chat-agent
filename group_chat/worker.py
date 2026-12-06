@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timedelta
 
 from .client import Client
-from .config import Config, credential, state_dir
+from .config import ASSETS, Config, state_dir
 from .media import image_preview
 from .prompts import DAILY, HANDOFF, SYSTEM
 from .protocol import reply
@@ -72,9 +72,13 @@ class Worker:
             + "\n你的表情："
             + encode(list(self.stickers))
         )
-        persona = credential("persona")
-        if persona.is_file():
-            self.system += "\n角色设定：\n" + persona.read_bytes().decode("utf-8")
+        self.group_prompt = ""
+        if code in {"gpt", "gemini", "deepseek"}:
+            persona = (ASSETS / "personas" / f"{code}.txt").read_bytes().decode("utf-8")
+            if code == "gpt":
+                self.group_prompt = persona
+            else:
+                self.system += "\n角色设定：\n" + persona
         self.backend = importlib.import_module(
             "group_chat.backends." + self.agent.backend
         ).Backend(self)
@@ -91,7 +95,7 @@ class Worker:
     def snapshot(self):
         return encode(
             {
-                "群设定": self.state.get("prompt", ""),
+                "群设定": self.group_prompt,
                 "群记忆": self.entries(),
                 "交接摘要": self.state.get("handoff", ""),
             }
@@ -321,7 +325,7 @@ class Worker:
     async def command(self, cmd):
         first, _, arg = cmd.partition(" ")
         if first == "/help":
-            result = "/status /stop /new /compact /model /prompt /group-profile；引用我或在命令后写我的名字或 code。"
+            result = "/status /stop /new /compact /model /group-profile；引用我或在命令后写我的名字或 code。"
         elif first == "/status":
             result = f"{self.agent.name} · {self.state.get('model', self.agent.model)} · {'忙碌' if self.task else '空闲'} · 上下文 {self.state.get('tokens', 0)} tokens · {self.state.get('turn_count', 0)} 批"
         elif first == "/stop":
@@ -354,13 +358,6 @@ class Worker:
                     + "\n"
                     + "、".join(options)
                 )
-        elif first == "/prompt" and not arg:
-            result = self.state.get("prompt", "") or "未设置群提示词。"
-        elif first == "/prompt" and (
-            arg == "clear" or arg.startswith("set ") and len(arg[4:]) <= 4000
-        ):
-            self.state.put("prompt", "" if arg == "clear" else arg[4:])
-            result = "保存成功。"
         elif first == "/group-profile" and not arg:
             result = "\n".join(self.entries()) or "暂无群记忆。"
         elif first == "/group-profile" and arg == "forget":

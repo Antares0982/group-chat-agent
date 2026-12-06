@@ -20,7 +20,6 @@ class Routing(IsolatedAsyncioTestCase):
                     k: {
                         "name": k,
                         "model": "mock",
-                        "probability": 0.1 if k == "b" else 1,
                     }
                     for k in "abc"
                 },
@@ -58,8 +57,7 @@ class Routing(IsolatedAsyncioTestCase):
         )
         self.assertNotIn("222", self.store.event("8")["body"])
         with patch("group_chat.store.random.random", return_value=0.6):
-            self.assertIsNone(self.store.claim("b", 100))
-            self.assertIsNone(self.store.claim("b", 500))
+            self.assertTrue(self.store.claim("b", 100))
             self.assertTrue(self.store.claim("a", 100))
 
     async def test_targets_quotes_and_offline_visibility(self):
@@ -128,6 +126,5 @@ class Routing(IsolatedAsyncioTestCase):
             text_parts("@a [at:agent:a][at:user:47]", self.cfg.agents),
             [("text", "@a "), ("agent", "a"), ("user", "47")],
         )
-        self.assertEqual(
-            command("/prompt b set x", None, self.cfg.agents), ("b", "/prompt set x")
-        )
+        self.assertIsNone(command("/prompt b set x", None, self.cfg.agents))
+        self.assertEqual(command("/model b", None, self.cfg.agents), ("b", "/model"))

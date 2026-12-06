@@ -12,7 +12,6 @@ COMMANDS = {
     "/status",
     "/help",
     "/model",
-    "/prompt",
     "/group-profile",
 }
 

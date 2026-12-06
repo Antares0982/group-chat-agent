@@ -17,7 +17,6 @@ compact_tokens = 258000
 name = "哈基米"
 aliases = ["Gemini", "双子", "谷歌娘"]
 model = "gemini-4-hydrogen"
-probability = 0.1
 daily_handoff = true
 compact_tokens = 150000
 

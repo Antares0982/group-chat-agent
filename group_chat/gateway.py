@@ -185,7 +185,12 @@ async def run():
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
     tasks = [
         asyncio.create_task(c)
-        for c in (bot.listen(gateway.receive), gateway.ingest(), stop.wait())
+        for c in (
+            bot.listen(gateway.receive),
+            gateway.ingest(),
+            gateway.track_group_size(),
+            stop.wait(),
+        )
     ]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

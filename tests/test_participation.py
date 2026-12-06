@@ -1,0 +1,180 @@
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+from group_chat.config import Config
+from group_chat.gateway import Gateway
+from group_chat.store import Store
+
+
+class Participation(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.cfg = Config(
+            {
+                "group": 123,
+                "workdir": str(self.root),
+                "agents": {
+                    code: {"model": "mock", "name": code.upper(), "probability": 0.1}
+                    for code in ("a", "b")
+                },
+            }
+        )
+        self.store = Store(self.root / "gateway.sqlite", self.cfg)
+        self.addCleanup(lambda: self.store.db.close())
+        self.bot = AsyncMock()
+        self.gw = Gateway(self.cfg, self.store, self.bot, self.root)
+        self.gw.online = {code: AsyncMock(closed=False) for code in self.cfg.agents}
+        self.gw.self_id = "99"
+
+    async def incoming(self, mid, segments):
+        self.gw.receive(
+            {
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 123,
+                "message_id": mid,
+                "self_id": 99,
+                "user_id": 42,
+                "message": segments,
+            }
+        )
+        event, peers, _ = self.gw.queue.get_nowait()
+        await self.gw.incoming(event, peers, 100)
+
+    def echo(self, mid, segments):
+        self.gw.receive(
+            {
+                "post_type": "message_sent",
+                "message_type": "group",
+                "group_id": 123,
+                "message_id": mid,
+                "self_id": 99,
+                "user_id": 99,
+                "message": segments,
+            }
+        )
+
+    def counts(self):
+        return dict(
+            self.store.db.execute("SELECT mid,proactive_agent FROM counted_messages")
+        )
+
+    async def test_real_messages_and_send_attribution(self):
+        text = {"type": "text", "data": {"text": "hello"}}
+        sticker = {"type": "image", "data": {"sub_type": 1}}
+        face = {"type": "face", "data": {"id": 1}}
+        image = {"type": "image", "data": {"file": "test", "sub_type": 0}}
+        self.gw.media.receive = AsyncMock(return_value=True)
+        await self.incoming("1", [sticker, face, {"type": "record", "data": {}}])
+        await self.incoming("2", [text, image, image, sticker])
+        self.assertTrue(self.store.event("2")["system"])
+        await self.incoming("3", [text, sticker])
+        await self.incoming("3", [text])
+        await self.incoming("4", [{"type": "text", "data": {"text": "/help a"}}])
+        self.bot.call.return_value = {"message_id": 5}
+        await self.gw.notice("A", "help")
+        self.echo(5, [text])
+        batch = self.store.claim("a", 200)["id"]
+        self.assertTrue(self.store.begin("a", batch))
+        self.echo(6, [text])
+        self.bot.call.return_value = {"message_id": 6}
+        await self.gw.outgoing("a", batch, "img", [], media=(b"image", "image"))
+        self.bot.call.return_value = {"message_id": 7}
+        await self.gw.outgoing("a", batch, "txt", [("text", "hello")])
+        self.echo(7, [text])
+        self.echo(8, [{"type": "text", "data": {"text": "A：\n"}}, face])
+        self.bot.call.return_value = {"message_id": 8}
+        await self.gw.outgoing("a", batch, "face", [("face", "1")])
+        self.echo(8, [text, face])
+        self.bot.call.return_value = {"message_id": 9}
+        await self.gw.outgoing("a", batch, "sticker", [], media=(b"sticker", "sticker"))
+        self.store.finish("a", batch, "completed")
+        await self.incoming("10", [{"type": "reply", "data": {"id": 7}}, text])
+        direct = self.store.claim("a", 205)["id"]
+        self.assertTrue(self.store.begin("a", direct))
+        self.bot.call.return_value = {"message_id": 11}
+        await self.gw.outgoing("a", direct, "reply", [("text", "ok")])
+        self.assertEqual(
+            self.counts(),
+            {
+                "2": None,
+                "3": None,
+                "4": None,
+                "5": None,
+                "6": "a",
+                "7": "a",
+                "10": None,
+                "11": None,
+            },
+        )
+
+    def test_warmup_threshold_and_independent_sampling(self):
+        db = self.store.db
+        db.executemany(
+            "INSERT INTO counted_messages VALUES(?,?)",
+            [(str(i), "a" if i < 8 else "b" if i < 12 else None) for i in range(19)],
+        )
+        self.assertEqual(self.store.sample_probability("a"), 1)
+        db.execute("UPDATE group_size SET members=10")
+        self.assertEqual(self.store.sample_probability("a"), 1)
+        self.store.count_received("20")
+        self.assertEqual(self.store.sample_probability("a"), 0.5)
+        self.assertEqual(self.store.sample_probability("b"), 1)
+        self.store.record(
+            {"id": "trigger", "content": []},
+            {"a": 1, "b": 1},
+            human=True,
+            can_reset=True,
+            received=100,
+        )
+        with patch("group_chat.store.random.random", return_value=0.5):
+            self.assertIsNone(self.store.claim("a", 115))
+            self.assertIsNone(self.store.claim("a", 999))
+            self.assertTrue(self.store.claim("b", 115))
+        self.assertEqual(
+            tuple(
+                db.execute(
+                    "SELECT silences,until FROM cadence WHERE code='a'"
+                ).fetchone()
+            ),
+            (0, 0),
+        )
+        self.store.record(
+            {"id": "at", "content": []},
+            {"a": 3},
+            human=True,
+            can_reset=True,
+            received=120,
+        )
+        with patch("group_chat.store.random.random", side_effect=AssertionError):
+            self.assertTrue(self.store.claim("a", 121)["required"])
+        for i in range(21, 41):
+            self.store.count_received(str(i))
+        self.assertEqual(self.store.sample_probability("a"), 1)
+
+    async def test_daily_member_lookup_persists_across_restart_and_failure(self):
+        self.bot.call.return_value = {"group_id": 123, "member_count": 50}
+        with patch("group_chat.router.time.time", return_value=1000):
+            await asyncio.gather(
+                self.gw.refresh_group_size(), self.gw.refresh_group_size()
+            )
+        self.bot.call.assert_awaited_once()
+        self.store.count_received("old", reported_at=1)
+        self.store.count_received("new")
+        self.store.db.close()
+        self.store = Store(self.root / "gateway.sqlite", self.cfg)
+        self.gw.store = self.store
+        self.assertEqual(self.counts(), {"new": None})
+        self.bot.call.side_effect = TimeoutError
+        with patch("group_chat.router.time.time", return_value=1000 + 86399):
+            self.assertEqual(await self.gw.refresh_group_size(), 1)
+        with patch("group_chat.router.time.time", return_value=1000 + 86400):
+            await self.gw.refresh_group_size()
+            await self.gw.refresh_group_size()
+        self.assertEqual(self.bot.call.await_count, 2)
+        self.assertEqual(
+            self.store.db.execute("SELECT members FROM group_size").fetchone()[0], 50
+        )

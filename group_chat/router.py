@@ -21,6 +21,18 @@ def person(code, name):
     return {"kind": "agent", "code": code, "name": name}
 
 
+def has_chat_content(segments):
+    for seg in segments:
+        if not isinstance(seg, dict) or not isinstance(seg.get("data"), dict):
+            continue
+        data = seg["data"]
+        if seg.get("type") == "text" and str(data.get("text") or "").strip():
+            return True
+        if seg.get("type") == "image" and str(data.get("sub_type", 0)) == "0":
+            return True
+    return False
+
+
 class Router:
     def __init__(self, cfg, store, bot, root):
         self.cfg, self.store, self.bot = cfg, store, bot
@@ -34,12 +46,17 @@ class Router:
 
     def receive(self, event):
         if (
-            event.get("post_type") == "message"
+            event.get("post_type") in {"message", "message_sent"}
             and event.get("message_type") == "group"
             and str(event.get("group_id")) == self.cfg.group
         ):
             self.self_id = str(event["self_id"])
-            if str(event.get("user_id")) != self.self_id:
+            if has_chat_content(event.get("message") or []):
+                self.store.count_received(event["message_id"], event.get("time"))
+            if (
+                event["post_type"] == "message"
+                and str(event.get("user_id")) != self.self_id
+            ):
                 self.queue.put_nowait((event, self.online.copy(), time.time()))
 
     async def ingest(self):
@@ -51,6 +68,47 @@ class Router:
                 LOG.warning("group ingress failed: %s", type(e).__name__)
             finally:
                 self.queue.task_done()
+
+    async def refresh_group_size(self):
+        now = time.time()
+        with self.store.db:
+            next_check = self.store.db.execute(
+                "SELECT next_check FROM group_size"
+            ).fetchone()[0]
+            if next_check > now:
+                return next_check - now
+            next_check = now + 86400
+            self.store.db.execute("UPDATE group_size SET next_check=?", (next_check,))
+        try:
+            group = await self.bot.call(
+                "get_group_info", {"group_id": int(self.cfg.group), "no_cache": True}
+            )
+            members = group["member_count"]
+            if (
+                type(members) is not int
+                or members < 1
+                or str(group["group_id"]) != self.cfg.group
+            ):
+                raise ValueError("Invalid group size")
+            with self.store.db:
+                self.store.db.execute("UPDATE group_size SET members=?", (members,))
+            LOG.info("group size refreshed members=%d", members)
+        except (
+            ConnectionError,
+            RuntimeError,
+            TimeoutError,
+            KeyError,
+            TypeError,
+            ValueError,
+            aiohttp.ClientError,
+        ) as err:
+            LOG.warning("group size refresh failed: %s", type(err).__name__)
+        return max(0, next_check - time.time())
+
+    async def track_group_size(self):
+        while True:
+            await self.bot.connected.wait()
+            await asyncio.sleep(await self.refresh_group_size())
 
     async def classify(self, body):
         cfg = self.cfg.classifier
@@ -152,8 +210,8 @@ class Router:
             },
             "content": [],
         }
+        normal = has_chat_content(e["message"])
         real_at = False
-        normal = False
         assets = []
         for seg in e["message"]:
             typ = seg["type"]
@@ -163,7 +221,6 @@ class Router:
                 continue
             if typ == "text":
                 val = d["text"]
-                normal |= bool(val.strip())
             elif typ == "at":
                 target = str(d["qq"])
                 if target == self.self_id:
@@ -200,7 +257,6 @@ class Router:
                     identity = self.media.identity(d.get("file_unique") or file, kind)
                     assets.append((file, kind, identity))
                     val = {"media": identity, "kind": kind}
-                normal |= kind == "image"
             else:
                 val = "[不支持的消息类型]"
             body["content"].append(val)
@@ -247,9 +303,7 @@ class Router:
                 await self.notice("系统", "目标暂时离线。")
                 return
             if (
-                request.startswith(
-                    ("/prompt set", "/prompt clear", "/group-profile forget")
-                )
+                request == "/group-profile forget"
                 and not self.cfg.members_can_edit
                 and uid != self.cfg.admin
             ):
@@ -312,7 +366,7 @@ class Router:
             self.store.turn(code, batch)
 
     async def notice(self, name, text, *, before_send=None):
-        await self.bot.call(
+        receipt = await self.bot.call(
             "send_group_msg",
             {
                 "group_id": int(self.cfg.group),
@@ -320,6 +374,8 @@ class Router:
             },
             before_send=before_send,
         )
+        if text.strip():
+            self.store.count_received(receipt["message_id"])
 
     async def outgoing(self, code, batch, op, parts, quote=None, media=None):
         t = self.store.turn(code, batch)
@@ -413,6 +469,12 @@ class Router:
             if self.online.get(c) is peer
         }
         self.store.record(
-            body, audience, human=False, epoch=t["epoch"], receipt=(op, batch)
+            body,
+            audience,
+            human=False,
+            epoch=t["epoch"],
+            receipt=(op, batch),
+            countable=bool(media and media[1] == "image")
+            or any(kind == "text" and value.strip() for kind, value in parts),
         )
         return mid

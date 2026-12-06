@@ -57,6 +57,7 @@ class OneBot:
     def __init__(self, settings):
         self.settings = settings
         self.ws = None
+        self.connected = asyncio.Event()
         self.pending = {}
         # asyncio.Lock queues waiters FIFO, including concurrent workers and notices.
         self._send_queue = asyncio.Lock()
@@ -151,6 +152,7 @@ class OneBot:
                         max_msg_size=16 * 1024 * 1024,
                     ) as ws:
                         self.ws = ws
+                        self.connected.set()
                         LOG.info("NapCat connected")
                         async for frame in ws:
                             if frame.type != aiohttp.WSMsgType.TEXT:
@@ -171,6 +173,7 @@ class OneBot:
                 except (aiohttp.ClientError, OSError, TimeoutError):
                     LOG.warning("NapCat connection lost")
                 finally:
+                    self.connected.clear()
                     self.ws = None
                     for future in list(self.pending.values()):
                         if not future.done():

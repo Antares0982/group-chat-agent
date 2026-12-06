@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 packages = ["group_chat","group_chat.backends"]
 py-modules = ["image_assets"]
 [tool.setuptools.package-data]
-group_chat = ["faces.json","assets/stickers/*/*","assets/pics/*","assets/skills/**/*"]
+group_chat = ["faces.json","assets/personas/*.txt","assets/stickers/*/*","assets/pics/*","assets/skills/**/*"]
 [project.scripts]
 group-chat-gateway = "group_chat.gateway:main"
 group-chat-worker = "group_chat.worker:main"

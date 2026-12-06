@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,code TEXT NOT NULL,status T
 CREATE TABLE IF NOT EXISTS chain(singleton INTEGER PRIMARY KEY CHECK(singleton=1),epoch INTEGER,hops INTEGER);
 INSERT OR IGNORE INTO chain VALUES(1,0,0);
 CREATE TABLE IF NOT EXISTS sends(op TEXT PRIMARY KEY,code TEXT NOT NULL,status TEXT NOT NULL,mid TEXT);
+CREATE TABLE IF NOT EXISTS counted_messages(mid TEXT PRIMARY KEY, proactive_agent TEXT) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS proactive_messages ON counted_messages(proactive_agent) WHERE proactive_agent IS NOT NULL;
+CREATE TABLE IF NOT EXISTS group_size(singleton INTEGER PRIMARY KEY CHECK(singleton=1), started INTEGER NOT NULL, members INTEGER, next_check REAL NOT NULL DEFAULT 0);
+INSERT OR IGNORE INTO group_size(singleton,started) VALUES(1,unixepoch());
 CREATE TABLE IF NOT EXISTS commands(code TEXT,seq INTEGER,command TEXT,PRIMARY KEY(code,seq));
 CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,digest TEXT,path TEXT,kind TEXT,blocked INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS reviews(endpoint TEXT,digest TEXT,blocked INTEGER,PRIMARY KEY(endpoint,digest));
@@ -73,6 +77,29 @@ class Store:
             (code, str(mid)),
         ).fetchone()
 
+    def count_received(self, mid, reported_at=None):
+        with self.db:
+            self.db.execute(
+                """INSERT OR IGNORE INTO counted_messages(mid)
+                   SELECT ? FROM group_size WHERE (? IS NULL OR ? >= started)
+                   AND NOT EXISTS (SELECT 1 FROM events WHERE mid=?)""",
+                (str(mid), reported_at, reported_at, str(mid)),
+            )
+
+    def sample_probability(self, code):
+        members = self.db.execute("SELECT members FROM group_size").fetchone()[0]
+        if not members:
+            return 1.0
+        total = self.db.execute("SELECT count(*) FROM counted_messages").fetchone()[0]
+        if total < 2 * members:
+            return 1.0
+        active = self.db.execute(
+            "SELECT count(*) FROM counted_messages WHERE proactive_agent=?", (code,)
+        ).fetchone()[0]
+        if active * members <= 2 * total:
+            return 1.0
+        return 2 * total / (active * members)
+
     def record(
         self,
         body,
@@ -84,6 +111,7 @@ class Store:
         system=False,
         received=None,
         receipt=None,
+        countable=False,
     ):
         now = time.time() if received is None else received
         with self.db:
@@ -128,6 +156,19 @@ class Store:
                 )
             if receipt:
                 op, batch = receipt
+                # An account echo may already have arrived. The receipt supplies the
+                # real turn and knows which text was only a generated sender label.
+                if countable:
+                    self.db.execute(
+                        """INSERT INTO counted_messages(mid,proactive_agent)
+                           SELECT ?, CASE WHEN priority=1 THEN code END FROM turns WHERE id=?
+                           ON CONFLICT(mid) DO UPDATE SET proactive_agent=excluded.proactive_agent""",
+                        (body["id"], batch),
+                    )
+                else:
+                    self.db.execute(
+                        "DELETE FROM counted_messages WHERE mid=?", (body["id"],)
+                    )
                 self.db.execute(
                     "UPDATE sends SET status='sent',mid=? WHERE op=?", (body["id"], op)
                 )
@@ -192,13 +233,12 @@ class Store:
                 )
             if now < deadline:
                 return None
-            if priority < 2 and random.random() >= self.cfg.agents[code].probability:
+            if priority < 2 and random.random() >= self.sample_probability(code):
                 self.db.execute(
                     "UPDATE audience SET sampled=1 WHERE code=? AND used=0 AND batch IS NULL AND priority>0",
                     (code,),
                 )
                 self.db.execute("UPDATE cadence SET last=? WHERE code=?", (now, code))
-                self.feedback(code, False, now)
                 LOG.info(
                     "ordinary sample missed agent=%s candidate_count=%d",
                     code,
