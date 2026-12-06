@@ -155,6 +155,77 @@ class Participation(IsolatedAsyncioTestCase):
             self.store.count_received(str(i))
         self.assertEqual(self.store.sample_probability("a"), 1)
 
+    def test_fixed_sampling_uses_one_draw_per_ordinary_batch(self):
+        self.store.cfg = Config(
+            {
+                "group": 123,
+                "workdir": str(self.root),
+                "agents": {
+                    "a": {
+                        "name": "A",
+                        "model": "mock",
+                        "sampling_mode": "fixed",
+                        "probability": 0.1,
+                    },
+                    "b": {"name": "B", "model": "mock", "sampling_mode": "adaptive"},
+                },
+            }
+        )
+        self.assertEqual(self.store.sample_probability("a"), 0.1)
+        self.store.db.execute("UPDATE group_size SET members=10")
+        self.store.db.executemany(
+            "INSERT INTO counted_messages VALUES(?, 'a')",
+            [(str(i),) for i in range(50)],
+        )
+        self.assertEqual(self.store.sample_probability("a"), 0.1)
+        self.assertEqual(self.store.sample_probability("b"), 1)
+
+        def record(mid, priority, received):
+            self.store.record(
+                {"id": mid, "content": []},
+                {"a": priority},
+                human=True,
+                can_reset=True,
+                received=received,
+            )
+
+        record("first", 1, 100)
+        with patch("group_chat.store.random.random", return_value=0.1) as draw:
+            self.assertIsNone(self.store.claim("a", 115))
+            self.assertIsNone(self.store.claim("a", 180))
+            draw.assert_called_once()
+        record("second", 1, 181)
+        with patch("group_chat.store.random.random", return_value=0.099):
+            batch = self.store.claim("a", 196)
+        self.assertFalse(batch["direct"])
+        self.assertTrue(self.store.begin("a", batch["id"]))
+        self.store.finish("a", batch["id"], "completed")
+        record("direct", 3, 197)
+        with patch("group_chat.store.random.random", side_effect=AssertionError):
+            self.assertTrue(self.store.claim("a", 198)["required"])
+
+    def test_fixed_sampling_config(self):
+        def agent(**fields):
+            cfg = Config(
+                {
+                    "group": 123,
+                    "workdir": str(self.root),
+                    "agents": {"a": {"name": "A", "model": "mock", **fields}},
+                }
+            )
+            return cfg.agents["a"]
+
+        for p in (0, 0.1, 1):
+            self.assertEqual(
+                agent(sampling_mode="fixed", probability=p).fixed_probability, p
+            )
+        self.assertIsNone(agent(probability=0.1).fixed_probability)
+        for p in (None, True, -1, 1.01, float("nan"), "0.1"):
+            with self.subTest(p=p), self.assertRaises(ValueError):
+                agent(sampling_mode="fixed", probability=p)
+        with self.assertRaises(ValueError):
+            agent(sampling_mode="unknown")
+
     async def test_daily_member_lookup_persists_across_restart_and_failure(self):
         self.bot.call.return_value = {"group_id": 123, "member_count": 50}
         with patch("group_chat.router.time.time", return_value=1000):

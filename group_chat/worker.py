@@ -238,6 +238,7 @@ class Worker:
 
     async def rotate(self):
         if not self.state.get("session"):
+            LOG.info("handoff skipped agent=%s reason=no_session", self.agent.code)
             return
 
         def check(o):
@@ -259,6 +260,7 @@ class Worker:
                 )
             self.state.db.execute("DELETE FROM settings WHERE key='snapshot'")
             self.state.db.execute("DELETE FROM seen")
+        LOG.info("handoff completed agent=%s", self.agent.code)
 
     async def daily(self, day):
         entries = self.entries()
@@ -323,6 +325,9 @@ class Worker:
         )
 
     async def command(self, cmd):
+        if cmd == "operator_handoff":
+            await self.rotate()
+            return
         first, _, arg = cmd.partition(" ")
         if first == "/help":
             result = "/status /stop /new /compact /model /group-profile；引用我或在命令后写我的名字或 code。"
@@ -448,6 +453,9 @@ async def run(code):
             task = asyncio.create_task(worker.run())
             for sig in (signal.SIGTERM, signal.SIGINT):
                 asyncio.get_running_loop().add_signal_handler(sig, task.cancel)
+            asyncio.get_running_loop().add_signal_handler(
+                signal.SIGUSR1, c.commands.put_nowait, "operator_handoff"
+            )
             try:
                 await task
             except asyncio.CancelledError:

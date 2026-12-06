@@ -87,6 +87,9 @@ class Store:
             )
 
     def sample_probability(self, code):
+        fixed = self.cfg.agents[code].fixed_probability
+        if fixed is not None:
+            return fixed
         members = self.db.execute("SELECT members FROM group_size").fetchone()[0]
         if not members:
             return 1.0

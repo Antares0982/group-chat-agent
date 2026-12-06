@@ -179,3 +179,21 @@ class GatewayBehavior(IsolatedAsyncioTestCase):
         w.backend.ask.return_value = '{"valid":[],"new":[]}'
         await w.daily("2026-01-01")
         self.assertEqual(w.entries(), [])
+
+    async def test_operator_handoff_saves_summary_without_sending_to_qq(self):
+        w = object.__new__(Worker)
+        w.agent = self.cfg.agents["a"]
+        w.state = State(self.root)
+        self.addCleanup(w.state.db.close)
+        w.state.put("session", "existing")
+        w.state.put("snapshot", "old")
+        w.client = AsyncMock()
+        w.backend = AsyncMock()
+        w.backend.ask.return_value = '{"summary":"本轮交接"}'
+        await w.command("operator_handoff")
+        self.assertEqual(w.state.get("handoff"), "本轮交接")
+        self.assertIsNone(w.state.get("session"))
+        self.assertIsNone(w.state.get("snapshot"))
+        await w.command("operator_handoff")
+        w.backend.ask.assert_awaited_once()
+        w.client.call.assert_not_awaited()

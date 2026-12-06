@@ -17,6 +17,7 @@ class AgentConfig:
     model: str
     aliases: tuple[str, ...]
     tools: tuple[str, ...]
+    fixed_probability: float | None
     daily_handoff: bool
     pack: Path
     compact_tokens: int
@@ -51,6 +52,16 @@ class Config:
             name = row["name"]
             if not name.strip() or re.search(r"[\x00-\x1f：]", name):
                 raise ValueError("Invalid agent name")
+            mode = row.get("sampling_mode", "adaptive")
+            probability = None
+            if mode == "fixed":
+                probability = row.get("probability")
+                if type(probability) not in (int, float) or not 0 <= probability <= 1:
+                    raise ValueError(
+                        f"{code}: fixed sampling requires a probability between 0 and 1"
+                    )
+            elif mode != "adaptive":
+                raise ValueError(f"{code}: sampling_mode must be adaptive or fixed")
             self.agents[code] = AgentConfig(
                 code,
                 name,
@@ -58,6 +69,7 @@ class Config:
                 row["model"],
                 tuple(row.get("aliases", ())),
                 tuple(sorted(k for k, v in acl.items() if code in v)),
+                probability,
                 row.get("daily_handoff", False),
                 Path(row.get("sticker_pack", ASSETS / "stickers" / code)),
                 int(row.get("compact_tokens", 150000)),

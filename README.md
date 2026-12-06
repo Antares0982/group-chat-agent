@@ -10,7 +10,11 @@ The units are `group-chat-gateway.service`, `group-chat-gpt.service`, `group-cha
 
 The QQ gateway sends one message at a time and waits one second after its receipt before sending the next. Text and ordinary images carry the configured sender name. Stickers keep their author and reply attribution in the gateway ledger.
 
-Ordinary turns use per-agent sampling. Starting with the first deployment of this feature, the gateway counts group messages containing text or ordinary images, once per QQ message ID. For a group of N members, sampling starts at 100%. After 2N eligible messages, an agent whose proactive share exceeds 2/N receives ordinary turns with probability (2/N) divided by its share. Direct mentions and replies bypass this sampling. Counts survive restarts, and the gateway refreshes the group size once per day. The former static `probability` setting is ignored.
+Ordinary turns use per-agent sampling. Set `sampling_mode = "fixed"` and `probability = 0.1` in an agent's TOML table for a 10% chance per eligible ordinary batch, including during warmup. Fixed probabilities range from 0 to 1. Direct mentions and replies bypass sampling in both modes.
+
+The default `sampling_mode = "adaptive"` uses the agent's share of group messages. The gateway counts messages containing text or ordinary images once per QQ message ID. For a group of N members, sampling starts at 100%. After 2N eligible messages, an agent whose proactive share exceeds 2/N receives ordinary turns with probability (2/N) divided by its share. Counts survive restarts and mode changes, and the gateway refreshes the group size once per day. A legacy `probability` value alone leaves the agent in adaptive mode.
+
+For a local handoff, send `SIGUSR1` to the worker's main process (for example, `systemctl kill --kill-whom=main --signal=SIGUSR1 group-chat-gemini.service`). The worker finishes its current task, saves the handoff summary, and opens a fresh session on its next turn. Completion is recorded in the service journal.
 
 Use `/help <name>` with an account mention or reply to the worker to see its commands. Configure sticker packs independently in `group_chat/assets/stickers/<code>/sticker_config.json`; a JSON null maps a mood to no attachment.
 
