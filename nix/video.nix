@@ -17,6 +17,8 @@ let
       url = "https://files.pythonhosted.org/packages/10/91/725321dfe7b8000161c068b1febddc226b2140dd0f3c76194a22c7a6a78f/video2agent-0.5.1-py3-none-any.whl";
       hash = "sha256-Mrsuko+/+8TKQqtyUbiRk/1b54Br7GB8HRvNKBDwZOQ=";
     };
+    # Nixpkgs certifi uses the system CA bundle, updated independently of its Python version.
+    pythonRelaxDeps = [ "certifi" ];
     dependencies = with p; [
       certifi
       numpy
