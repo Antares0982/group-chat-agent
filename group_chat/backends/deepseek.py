@@ -1,6 +1,7 @@
 import base64
 import logging
 import uuid
+from functools import wraps
 
 from pydantic_ai import Agent, BinaryContent, ModelMessagesTypeAdapter, ToolFailed
 from pydantic_ai.capabilities import Hooks
@@ -18,17 +19,22 @@ def on_tool_error(ctx, *, call, tool_def, args, error):
     raise ToolFailed(tool_failure(call.tool_name, error)) from error
 
 
-async def view_image(image_id: str):
-    """Open an image from the current group and return its file path and preview."""
-    result = await REGISTRY["view_image"](image_id)
-    preview = result.pop("preview")
-    data = base64.b64decode(preview["data"])
-    from pydantic_ai import ToolReturn
+def with_preview(tool):
+    @wraps(tool)
+    async def call(*args, **kwargs):
+        result = await tool(*args, **kwargs)
+        preview = result.pop("preview", None)
+        if preview is None:
+            return result
+        data = base64.b64decode(preview["data"])
+        from pydantic_ai import ToolReturn
 
-    return ToolReturn(
-        return_value=result,
-        content=[BinaryContent(data=data, media_type=preview["mimeType"])],
-    )
+        return ToolReturn(
+            return_value=result,
+            content=[BinaryContent(data=data, media_type=preview["mimeType"])],
+        )
+
+    return call
 
 
 class Backend:
@@ -47,7 +53,11 @@ class Backend:
             instructions=app.system,
             capabilities=[Hooks(tool_execute_error=on_tool_error)],
             tools=[
-                (view_image if k == "view_image" else REGISTRY[k])
+                (
+                    with_preview(REGISTRY[k])
+                    if k in {"view_image", "video_digest", "video_frames"}
+                    else REGISTRY[k]
+                )
                 for k in app.agent.tools
                 if k in REGISTRY
             ],

@@ -2,6 +2,7 @@ import base64
 import logging
 import uuid
 from contextlib import aclosing
+from functools import wraps
 
 from google.adk.agents import LlmAgent
 from google.adk.agents.run_config import RunConfig
@@ -26,13 +27,20 @@ def on_tool_error(tool, args, tool_context, error):
         return {"error": tool_failure(tool.name, error)}
 
 
-async def view_image(image_id: str):
-    """Open an image from the current group and return its file path and preview."""
-    result = await REGISTRY["view_image"](image_id)
-    preview = result.pop("preview")
-    data = base64.b64decode(preview["data"])
-    result["preview"] = types.Part.from_bytes(data=data, mime_type=preview["mimeType"])
-    return result
+def with_preview(tool):
+    @wraps(tool)
+    async def call(*args, **kwargs):
+        result = await tool(*args, **kwargs)
+        preview = result.pop("preview", None)
+        if preview is None:
+            return result
+        data = base64.b64decode(preview["data"])
+        result["preview"] = types.Part.from_bytes(
+            data=data, mime_type=preview["mimeType"]
+        )
+        return result
+
+    return call
 
 
 class Backend:
@@ -57,7 +65,11 @@ class Backend:
             generate_content_config=self.config,
             on_tool_error_callback=on_tool_error,
             tools=[
-                (view_image if k == "view_image" else REGISTRY[k])
+                (
+                    with_preview(REGISTRY[k])
+                    if k in {"view_image", "video_digest", "video_frames"}
+                    else REGISTRY[k]
+                )
                 for k in a.tools
                 if k in REGISTRY
             ],

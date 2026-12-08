@@ -112,9 +112,13 @@ let
         after = [
           "group-chat-gateway.service"
           "group-chat-workspaces.service"
-        ];
+        ]
+        ++ lib.optional cfg.video.enable "group-chat-video.service";
         requires = [ "group-chat-workspaces.service" ];
-        wants = [ "group-chat-gateway.service" ];
+        wants = [
+          "group-chat-gateway.service"
+        ]
+        ++ lib.optional cfg.video.enable "group-chat-video.service";
         wantedBy = [ "multi-user.target" ];
         path = [
           runtime
@@ -161,6 +165,7 @@ let
               "${requirement}:/etc/codex/requirements.toml"
               "${codexConfig}:${state}/codex/config.toml"
             ]
+            ++ lib.optional cfg.video.enable "/run/group-chat-video"
             ++ cfg.codexMounts;
           };
       };
@@ -173,7 +178,9 @@ let
     };
 in
 {
+  imports = [ ./video.nix ];
   options.services.group-chat-agent = {
+    video.enable = lib.mkEnableOption "shared Bilibili video understanding tools";
     enable = lib.mkEnableOption "shared OneBot group chat gateway and independent workers";
     package = lib.mkOption {
       type = lib.types.package;

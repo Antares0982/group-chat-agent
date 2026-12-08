@@ -8,6 +8,7 @@ from datetime import datetime
 import aiohttp
 
 from .config import credential
+from .bilibili import card_text
 from .faces import face_label
 from .media import Media
 from .prompts import CLASSIFY
@@ -27,6 +28,8 @@ def has_chat_content(segments):
             continue
         data = seg["data"]
         if seg.get("type") == "text" and str(data.get("text") or "").strip():
+            return True
+        if seg.get("type") == "json" and card_text(data.get("data")):
             return True
         if seg.get("type") == "image" and str(data.get("sub_type", 0)) == "0":
             return True
@@ -221,6 +224,8 @@ class Router:
                 continue
             if typ == "text":
                 val = d["text"]
+            elif typ == "json":
+                val = card_text(d.get("data")) or "[不支持的消息类型]"
             elif typ == "at":
                 target = str(d["qq"])
                 if target == self.self_id:

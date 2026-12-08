@@ -17,6 +17,7 @@ from image_assets import read_image, save_image
 from .config import credential
 from .image_api import image_request, request_image
 from .media import image_preview
+from .video_service import SOCKET as VIDEO_SOCKET
 
 current = contextvars.ContextVar("group_chat_turn", default=None)
 LOG = logging.getLogger(__name__)
@@ -115,6 +116,72 @@ async def view_image(image_id: str) -> dict:
     path = await asyncio.to_thread(save_image, e.work, data)
     preview, _ = await asyncio.to_thread(image_preview, data)
     return {"path": path, "preview": preview}
+
+
+async def video_call(name, **arguments):
+    ctx(name)
+    async with asyncio.timeout(600):
+        reader, writer = await asyncio.open_unix_connection(
+            VIDEO_SOCKET, limit=32 * 1024**2
+        )
+        try:
+
+            def send(method, params, seq=None):
+                request = {"jsonrpc": "2.0", "method": method, "params": params}
+                if seq is not None:
+                    request["id"] = seq
+                writer.write(json.dumps(request).encode() + b"\n")
+
+            send(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "group-chat-agent", "version": "1"},
+                },
+                1,
+            )
+            await writer.drain()
+            if "result" not in json.loads(await reader.readline()):
+                raise ValueError("Video2Agent initialization failed")
+            send("notifications/initialized", {})
+            send("tools/call", {"name": name, "arguments": arguments}, 2)
+            await writer.drain()
+            reply = json.loads(await reader.readline())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    if "error" in reply:
+        return {"error": reply["error"]["message"]}
+    parts = reply["result"]["content"]
+    result = json.loads(next(p["text"] for p in parts if p["type"] == "text"))
+    preview = next((p for p in parts if p["type"] == "image"), None)
+    if preview:
+        result["preview"] = preview
+    return result
+
+
+async def video_ingest(source: str = "", job_id: str = "") -> dict:
+    """Index a Bilibili BV ID, video URL or b23.tv link. Poll with the returned job_id until ready."""
+    return await video_call(
+        "video_ingest",
+        **{k: v for k, v in {"source": source, "job_id": job_id}.items() if v},
+    )
+
+
+async def video_read(video_id: str, start: str = "0") -> dict:
+    """Read timestamped speech or subtitles for an indexed video. Resume with next_start_ms followed by ms."""
+    return await video_call("video_read", video_id=video_id, start=start)
+
+
+async def video_digest(video_id: str) -> dict:
+    """Summarize indexed evidence and return a contact sheet of video frames when available."""
+    return await video_call("video_digest", video_id=video_id)
+
+
+async def video_frames(video_id: str, at: str) -> dict:
+    """Inspect a frame at one timestamp in an indexed Bilibili video (seconds or HH:MM:SS)."""
+    return await video_call("video_frames", video_id=video_id, at=at)
 
 
 async def list_images() -> dict:
@@ -255,6 +322,10 @@ REGISTRY = {
         search_web,
         fetch_url,
         view_image,
+        video_ingest,
+        video_read,
+        video_digest,
+        video_frames,
         generate_image,
         list_images,
         send_image,

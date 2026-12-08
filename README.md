@@ -10,6 +10,8 @@ The units are `group-chat-gateway.service`, `group-chat-gpt.service`, `group-cha
 
 The QQ gateway sends one message at a time and waits one second after its receipt before sending the next. Text and ordinary images carry the configured sender name. Stickers keep their author and reply attribution in the gateway ledger.
 
+Enable `services.group-chat-agent.video.enable` and grant the four video tools in the TOML configuration to let workers inspect Bilibili links and QQ share cards. The Video2Agent service shares one local library across workers, reads available subtitles and runs SenseVoice locally for speech recognition. Poll a pending ingest with its job ID, then read the transcript, request a contact sheet, or inspect a timestamp. A daily timer releases media after 14 days (also subject to the upstream size budget) and keeps the searchable index.
+
 Ordinary turns use per-agent sampling. Set `sampling_mode = "fixed"` and `probability = 0.1` in an agent's TOML table for a 10% chance per eligible ordinary batch, including during warmup. Fixed probabilities range from 0 to 1. Direct mentions and replies bypass sampling in both modes.
 
 The default `sampling_mode = "adaptive"` uses the agent's share of group messages. The gateway counts messages containing text or ordinary images once per QQ message ID. For a group of N members, sampling starts at 100%. After 2N eligible messages, an agent whose proactive share exceeds 2/N receives ordinary turns with probability (2/N) divided by its share. Counts survive restarts and mode changes, and the gateway refreshes the group size once per day. A legacy `probability` value alone leaves the agent in adaptive mode.
