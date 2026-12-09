@@ -118,6 +118,12 @@ async def view_image(image_id: str) -> dict:
     return {"path": path, "preview": preview}
 
 
+async def view_forward(forward_id: str) -> dict:
+    """Read a visible QQ forwarded message as JSON. Nested forwards are expanded automatically; open images with view_image."""
+    e = ctx("view_forward")
+    return await e.client.call("forward", batch=e.batch, id=forward_id)
+
+
 async def video_call(name, **arguments):
     ctx(name)
     async with asyncio.timeout(600):
@@ -322,6 +328,7 @@ REGISTRY = {
         search_web,
         fetch_url,
         view_image,
+        view_forward,
         video_ingest,
         video_read,
         video_digest,

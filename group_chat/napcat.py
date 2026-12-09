@@ -94,51 +94,73 @@ class OneBot:
         finally:
             self.pending.pop(echo, None)
 
-    async def image(self, file):
-        result = await self.call("get_image", {"file": file})
-        encoded = result.get("base64")
-        if encoded:
-            if (
-                not isinstance(encoded, str)
-                or len(encoded) > (IMAGE_LIMIT + 2) // 3 * 4
-            ):
-                raise ValueError("Image exceeds 10 MiB")
-            data = base64.b64decode(encoded, validate=True)
-        else:
-            url = result.get("url", "")
-            parts = urlsplit(url)
-            if (
-                parts.scheme != "https"
-                or not parts.hostname
-                or parts.username
-                or parts.port not in (None, 443)
-            ):
-                raise ValueError("NapCat did not provide downloadable image bytes")
+    async def _download_image_url(self, url):
+        parts = urlsplit(url)
+        if (
+            parts.scheme != "https"
+            or not parts.hostname
+            or parts.username
+            or parts.port not in (None, 443)
+        ):
+            raise ValueError("NapCat did not provide downloadable image bytes")
+        try:
+            address = ipaddress.ip_address(parts.hostname)
+        except ValueError:
+            address = None
+        if address is not None and not address.is_global:
+            raise ValueError("Non-public image URL")
+        connector = aiohttp.TCPConnector(resolver=PublicResolver())
+        async with aiohttp.ClientSession(
+            connector=connector,
+            trust_env=False,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as client:
+            async with client.get(url, allow_redirects=False) as response:
+                if response.status != 200:
+                    raise ValueError("Image download failed")
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    data.extend(chunk)
+                    if len(data) > IMAGE_LIMIT:
+                        raise ValueError("Image exceeds 10 MiB")
+                return bytes(data)
+
+    async def image(self, file, *, fallback_url=None):
+        data = None
+        if file:
             try:
-                address = ipaddress.ip_address(parts.hostname)
-            except ValueError:
-                address = None
-            if address is not None and not address.is_global:
-                raise ValueError("Non-public image URL")
-            connector = aiohttp.TCPConnector(resolver=PublicResolver())
-            async with aiohttp.ClientSession(
-                connector=connector,
-                trust_env=False,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as client:
-                async with client.get(url, allow_redirects=False) as response:
-                    if response.status != 200:
-                        raise ValueError("Image download failed")
-                    data = bytearray()
-                    async for chunk in response.content.iter_chunked(65536):
-                        data.extend(chunk)
-                        if len(data) > IMAGE_LIMIT:
-                            raise ValueError("Image exceeds 10 MiB")
-                    data = bytes(data)
+                result = await self.call("get_image", {"file": file})
+                encoded = result.get("base64")
+                if encoded:
+                    if (
+                        not isinstance(encoded, str)
+                        or len(encoded) > (IMAGE_LIMIT + 2) // 3 * 4
+                    ):
+                        raise ValueError("Image exceeds 10 MiB")
+                    data = base64.b64decode(encoded, validate=True)
+                else:
+                    data = await self._download_image_url(result.get("url", ""))
+            except (RuntimeError, ValueError, aiohttp.ClientError, TimeoutError):
+                if not fallback_url:
+                    raise
+        if data is None:
+            if not fallback_url:
+                raise ValueError("NapCat did not provide downloadable image bytes")
+            data = await self._download_image_url(fallback_url)
         if not data or len(data) > IMAGE_LIMIT:
             raise ValueError("Image exceeds 10 MiB or is empty")
         image_suffix(data)
         return data
+
+    async def forward(self, raw_id):
+        try:
+            result = await self.call("get_forward_msg", {"message_id": str(raw_id)})
+        except RuntimeError:
+            result = await self.call("get_forward_msg", {"id": str(raw_id)})
+        messages = result.get("messages") if isinstance(result, dict) else None
+        if not isinstance(messages, list):
+            raise ValueError("Forward message unavailable")
+        return messages
 
     async def listen(self, receive):
         token = credential("napcat").read_text().strip()

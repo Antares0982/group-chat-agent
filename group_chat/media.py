@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import hashlib
 import io
 import logging
@@ -35,6 +36,22 @@ class Media:
         self.db = store.db
         self.bot = bot
         self.url = url
+        self._locks = {}
+
+    @contextlib.asynccontextmanager
+    async def _lock(self, key):
+        entry = self._locks.get(key)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._locks[key] = entry
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                self._locks.pop(key, None)
 
     async def classify(self, digest, preview):
         async with aiohttp.ClientSession(
@@ -77,51 +94,60 @@ class Media:
     def identity(self, file, kind):
         return hashlib.sha256((kind + "\0" + file).encode()).hexdigest()
 
-    async def receive(self, file, kind, identifier):
-        item = self.db.execute(
-            "SELECT * FROM media WHERE id=?", (identifier,)
-        ).fetchone()
-        if item and item["blocked"]:
-            return True
-        cached = self.root / item["path"] if item and item["path"] else None
-        if cached and cached.is_file():
-            reviewed = self.db.execute(
-                "SELECT blocked FROM reviews WHERE endpoint=? AND digest=?",
-                (self.url, item["digest"]),
+    async def receive(self, file, kind, identifier, *, fallback_url=None):
+        async with self._lock(identifier):
+            item = self.db.execute(
+                "SELECT * FROM media WHERE id=?", (identifier,)
             ).fetchone()
-            if kind != "image" or reviewed:
-                return bool(reviewed and reviewed[0])
-            data = cached.read_bytes()
-        else:
-            data = await self.bot.image(file)
-        image_format(data)
-        if kind == "image":
-            preview, _ = await asyncio.to_thread(image_preview, data)
-            digest = hashlib.sha256(base64.b64decode(preview["data"])).hexdigest()
-            existing = self.db.execute(
-                "SELECT blocked FROM reviews WHERE endpoint=? AND digest=?",
-                (self.url, digest),
-            ).fetchone()
-            blocked = (
-                bool(existing[0]) if existing else await self.classify(digest, preview)
-            )
+            if item and item["blocked"]:
+                return True
+            cached = self.root / item["path"] if item and item["path"] else None
+            if cached and cached.is_file():
+                reviewed = self.db.execute(
+                    "SELECT blocked FROM reviews WHERE endpoint=? AND digest=?",
+                    (self.url, item["digest"]),
+                ).fetchone()
+                if kind != "image" or reviewed:
+                    return bool(reviewed and reviewed[0])
+                data = cached.read_bytes()
+            else:
+                data = (
+                    await self.bot.image(file, fallback_url=fallback_url)
+                    if fallback_url
+                    else await self.bot.image(file)
+                )
+            image_format(data)
+            if kind == "image":
+                preview, _ = await asyncio.to_thread(image_preview, data)
+                digest = hashlib.sha256(base64.b64decode(preview["data"])).hexdigest()
+                existing = self.db.execute(
+                    "SELECT blocked FROM reviews WHERE endpoint=? AND digest=?",
+                    (self.url, digest),
+                ).fetchone()
+                blocked = (
+                    bool(existing[0])
+                    if existing
+                    else await self.classify(digest, preview)
+                )
+                with self.db:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO reviews VALUES(?,?,?)",
+                        (self.url, digest, int(blocked)),
+                    )
+            else:
+                digest = hashlib.sha256(data).hexdigest()
+                blocked = False
+            filename = identifier if not blocked else None
+            if filename:
+                (self.root / filename).write_bytes(data)
+            else:
+                (self.root / identifier).unlink(missing_ok=True)
             with self.db:
                 self.db.execute(
-                    "INSERT OR REPLACE INTO reviews VALUES(?,?,?)",
-                    (self.url, digest, int(blocked)),
+                    "INSERT OR REPLACE INTO media VALUES(?,?,?,?,?)",
+                    (identifier, digest, filename, kind, int(blocked)),
                 )
-        else:
-            digest = hashlib.sha256(data).hexdigest()
-            blocked = False
-        filename = identifier if not blocked else None
-        if filename:
-            (self.root / filename).write_bytes(data)
-        with self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO media VALUES(?,?,?,?,?)",
-                (identifier, digest, filename, kind, int(blocked)),
-            )
-        return blocked
+            return blocked
 
     def quarantine(self, ids):
         with self.db:
@@ -147,25 +173,51 @@ class Media:
                 (mid, code),
             ).fetchone()
 
-        row = visible()
-        if not row or not row[0]:
-            raise ValueError("Image unavailable")
-        data = await asyncio.to_thread((self.root / row[0]).read_bytes)
-        pending = self.db.execute(
-            "SELECT digest FROM legacy_media_checks WHERE id=?", (mid,)
-        ).fetchone()
-        if pending:
-            preview, _ = await asyncio.to_thread(image_preview, data)
-            actual = hashlib.sha256(base64.b64decode(preview["data"])).hexdigest()
-            verdict = self.db.execute(
-                "SELECT blocked FROM reviews WHERE endpoint=? AND digest=?",
-                (self.url, actual),
+        def visible_forward():
+            return self.db.execute(
+                "SELECT fm.file, fm.url, fm.kind FROM forward_media fm JOIN audience a USING(seq) JOIN events e USING(seq) WHERE fm.id=? AND a.code=? AND e.system=0 ORDER BY fm.seq DESC LIMIT 1",
+                (mid, code),
             ).fetchone()
-            if actual != pending[0] or not verdict or verdict[0]:
-                self.quarantine([mid])
-                raise ValueError("Archived bytes do not match their moderation receipt")
-            with self.db:
-                self.db.execute("DELETE FROM legacy_media_checks WHERE id=?", (mid,))
-        if not visible():
-            raise ValueError("Image quarantined")
-        return data
+
+        row = visible()
+        if row and row[0]:
+            data = await asyncio.to_thread((self.root / row[0]).read_bytes)
+            pending = self.db.execute(
+                "SELECT digest FROM legacy_media_checks WHERE id=?", (mid,)
+            ).fetchone()
+            if pending:
+                preview, _ = await asyncio.to_thread(image_preview, data)
+                actual = hashlib.sha256(base64.b64decode(preview["data"])).hexdigest()
+                verdict = self.db.execute(
+                    "SELECT blocked FROM reviews WHERE endpoint=? AND digest=?",
+                    (self.url, actual),
+                ).fetchone()
+                if actual != pending[0] or not verdict or verdict[0]:
+                    self.quarantine([mid])
+                    raise ValueError(
+                        "Archived bytes do not match their moderation receipt"
+                    )
+                with self.db:
+                    self.db.execute(
+                        "DELETE FROM legacy_media_checks WHERE id=?", (mid,)
+                    )
+            if not visible():
+                raise ValueError("Image quarantined")
+            return data
+
+        fwd = visible_forward()
+        if not fwd:
+            raise ValueError("Image unavailable")
+        blocked = await self.receive(
+            fwd["file"], fwd["kind"], mid, fallback_url=fwd["url"]
+        )
+        if blocked:
+            raise ValueError("图片未通过内容审核")
+        if not visible_forward():
+            raise ValueError("Image unavailable")
+        item = self.db.execute(
+            "SELECT path FROM media WHERE id=? AND blocked=0", (mid,)
+        ).fetchone()
+        if not item or not item[0]:
+            raise ValueError("Image unavailable")
+        return await asyncio.to_thread((self.root / item[0]).read_bytes)

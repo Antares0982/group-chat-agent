@@ -16,10 +16,21 @@ from .protocol import command
 from .store import encode
 
 LOG = logging.getLogger(__name__)
+MAX_FORWARD_DEPTH = 3
+FORWARD_DEPTH_EXCEEDED = "嵌套过深无法显示"
+MEDIA_CONCURRENCY = 5
 
 
 def person(code, name):
     return {"kind": "agent", "code": code, "name": name}
+
+
+def forward_source(data):
+    raw_id = data.get("id") or data.get("res_id") or data.get("resid")
+    raw_id = str(raw_id) if raw_id not in (None, "") else None
+    content = data.get("content")
+    inline = content if isinstance(content, list) and content else None
+    return raw_id, inline
 
 
 def has_chat_content(segments):
@@ -33,6 +44,10 @@ def has_chat_content(segments):
             return True
         if seg.get("type") == "image" and str(data.get("sub_type", 0)) == "0":
             return True
+        if seg.get("type") == "forward":
+            raw_id, inline = forward_source(data)
+            if raw_id or inline is not None:
+                return True
     return False
 
 
@@ -43,9 +58,57 @@ class Router:
         self.online = {}
         self.transports = {}
         self.queue = asyncio.Queue()
+        self._commit_queue = asyncio.Queue()
+        self._inflight = {}
+        self._prefetch_tasks = set()
+        self._media_sem = asyncio.Semaphore(MEDIA_CONCURRENCY)
         self.self_id = None
         self.member_cache = {}
         self.stickers = {}
+
+    def has_inflight(self, cutoff):
+        if not self.queue.empty():
+            return True
+        return any(arrived <= cutoff for arrived in self._inflight.values())
+
+    def _extract_assets(self, segments):
+        assets = []
+        for seg in segments:
+            if not isinstance(seg, dict) or not isinstance(seg.get("data"), dict):
+                continue
+            typ = seg.get("type")
+            if typ not in {"image", "mface"}:
+                continue
+            d = seg["data"]
+            kind = (
+                "sticker"
+                if typ == "mface" or str(d.get("sub_type", 0)) != "0"
+                else "image"
+            )
+            file = d.get("file_id") or d.get("file") or d.get("url")
+            if file:
+                identity = self.media.identity(d.get("file_unique") or file, kind)
+                assets.append((file, kind, identity))
+        return assets
+
+    async def _fetch_asset(self, file, kind, identity):
+        async with self._media_sem:
+            try:
+                return await self.media.receive(file, kind, identity), None
+            except Exception as err:
+                return None, err
+
+    async def _prefetch_event(self, event):
+        if self.store.event(str(event["message_id"])):
+            return {}
+        assets = self._extract_assets(event.get("message") or [])
+        if not assets:
+            return {}
+        unique = list(dict.fromkeys(assets))
+        results = await asyncio.gather(
+            *(self._fetch_asset(f, k, i) for f, k, i in unique)
+        )
+        return dict(zip(unique, results))
 
     def receive(self, event):
         if (
@@ -63,14 +126,39 @@ class Router:
                 self.queue.put_nowait((event, self.online.copy(), time.time()))
 
     async def ingest(self):
-        while True:
-            event, peers, arrived = await self.queue.get()
-            try:
-                await self.incoming(event, peers, arrived)
-            except Exception as e:
-                LOG.warning("group ingress failed: %s", type(e).__name__)
-            finally:
-                self.queue.task_done()
+        async def dispatch():
+            while True:
+                event, peers, arrived = await self.queue.get()
+                token = object()
+                self._inflight[token] = arrived
+                task = asyncio.create_task(self._prefetch_event(event))
+                self._prefetch_tasks.add(task)
+                task.add_done_callback(self._prefetch_tasks.discard)
+                self._commit_queue.put_nowait((token, event, peers, arrived, task))
+
+        async def commit():
+            while True:
+                token, event, peers, arrived, task = await self._commit_queue.get()
+                try:
+                    prefetched = await task
+                    await self.incoming(event, peers, arrived, prefetched=prefetched)
+                except Exception as e:
+                    LOG.warning("group ingress failed: %s", type(e).__name__)
+                finally:
+                    self._inflight.pop(token, None)
+                    self._commit_queue.task_done()
+                    self.queue.task_done()
+
+        tasks = [asyncio.create_task(dispatch()), asyncio.create_task(commit())]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for t in tasks:
+                t.cancel()
+            for t in list(self._prefetch_tasks):
+                t.cancel()
+            await asyncio.gather(*tasks, *self._prefetch_tasks, return_exceptions=True)
+            self._inflight.clear()
 
     async def refresh_group_size(self):
         now = time.time()
@@ -195,7 +283,187 @@ class Router:
         self.member_cache[uid] = (time.time(), data)
         return data
 
-    async def incoming(self, e, peers, arrived):
+    async def _expand_forward(self, raw_id, inline, depth, ancestors, seq, media_rows):
+        if inline is not None:
+            raw_nodes = inline
+        else:
+            raw_nodes = await self.bot.forward(raw_id)
+        messages = []
+        for item in raw_nodes:
+            if not isinstance(item, dict):
+                continue
+            node = (
+                item["data"]
+                if item.get("type") == "node" and isinstance(item.get("data"), dict)
+                else item
+            )
+            sender_obj = (
+                node.get("sender") if isinstance(node.get("sender"), dict) else {}
+            )
+            uid = (
+                node.get("user_id")
+                or node.get("uin")
+                or sender_obj.get("user_id")
+                or sender_obj.get("uin")
+            )
+            uid_str = str(uid) if uid not in (None, "") else ""
+            name = (
+                sender_obj.get("card")
+                or sender_obj.get("nickname")
+                or node.get("nickname")
+                or node.get("name")
+                or uid_str
+                or "未知用户"
+            )
+            sender = {"kind": "user", "name": str(name)}
+            if uid_str and uid_str != self.self_id:
+                sender["id"] = uid_str
+            raw_segments = (
+                node.get("message")
+                if isinstance(node.get("message"), list)
+                else node.get("content")
+            )
+            if isinstance(raw_segments, str):
+                raw_segments = [{"type": "text", "data": {"text": raw_segments}}]
+            elif not isinstance(raw_segments, list):
+                raw_segments = []
+            content = []
+            for seg in raw_segments:
+                if not isinstance(seg, dict) or not isinstance(seg.get("data"), dict):
+                    continue
+                typ = seg.get("type")
+                d = seg["data"]
+                if typ == "reply":
+                    continue
+                if typ == "text":
+                    val = str(d.get("text") or "")
+                elif typ == "json":
+                    val = card_text(d.get("data")) or "[不支持的消息类型]"
+                elif typ == "at":
+                    target = str(d.get("qq") or "")
+                    if target == "all":
+                        val = {"at_all": True}
+                    elif not target or target == self.self_id:
+                        val = {"mention": {"kind": "unresolved"}}
+                    else:
+                        try:
+                            member = await self.member(target)
+                        except (
+                            ValueError,
+                            RuntimeError,
+                            ConnectionError,
+                            TimeoutError,
+                        ):
+                            member = {}
+                        val = {
+                            "mention": {
+                                "kind": "user",
+                                "id": target,
+                                "name": member.get("card")
+                                or member.get("nickname")
+                                or d.get("name")
+                                or target,
+                            }
+                        }
+                elif typ == "face":
+                    val = (
+                        face_label(str(d["id"]))
+                        if "id" in d and d["id"] is not None
+                        else "[不支持的消息类型]"
+                    )
+                elif typ in {"image", "mface"}:
+                    kind = (
+                        "sticker"
+                        if typ == "mface" or str(d.get("sub_type", 0)) != "0"
+                        else "image"
+                    )
+                    file = d.get("file_id") or d.get("file")
+                    url = d.get("url") if isinstance(d.get("url"), str) else None
+                    if (
+                        isinstance(file, str)
+                        and file.startswith("https://")
+                        and not url
+                    ):
+                        url = file
+                        file = None
+                    locator = d.get("file_unique") or file or url
+                    if not locator:
+                        val = "[图片不可用]"
+                    else:
+                        identity = self.media.identity(str(locator), kind)
+                        media_rows.append(
+                            (
+                                identity,
+                                seq,
+                                str(file) if file else None,
+                                url,
+                                kind,
+                            )
+                        )
+                        val = {"media": identity, "kind": kind}
+                elif typ == "forward":
+                    if depth >= MAX_FORWARD_DEPTH:
+                        val = FORWARD_DEPTH_EXCEEDED
+                    else:
+                        child_id, child_inline = forward_source(d)
+                        if child_id and child_id in ancestors:
+                            val = FORWARD_DEPTH_EXCEEDED
+                        elif not child_id and child_inline is None:
+                            val = "[转发消息不可用]"
+                        else:
+                            next_ancestors = (
+                                ancestors | {child_id} if child_id else ancestors
+                            )
+                            try:
+                                nested = await self._expand_forward(
+                                    child_id,
+                                    child_inline,
+                                    depth + 1,
+                                    next_ancestors,
+                                    seq,
+                                    media_rows,
+                                )
+                                val = {"forward": {"messages": nested}}
+                            except (
+                                ValueError,
+                                RuntimeError,
+                                ConnectionError,
+                                TimeoutError,
+                            ):
+                                val = "[转发消息不可用]"
+                else:
+                    val = "[不支持的消息类型]"
+                content.append(val)
+            entry = {"sender": sender, "content": content}
+            ts = node.get("time")
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+                entry["time"] = datetime.fromtimestamp(ts).isoformat(timespec="seconds")
+            messages.append(entry)
+        return messages
+
+    async def read_forward(self, code, fid):
+        row = self.store.visible_forward(code, fid)
+        if not row:
+            raise ValueError("Forward message unavailable")
+        inline = json.loads(row["inline"]) if row["inline"] else None
+        raw_id = row["raw_id"]
+        ancestors = {raw_id} if raw_id else set()
+        media_rows = []
+        messages = await self._expand_forward(
+            raw_id, inline, 1, ancestors, row["seq"], media_rows
+        )
+        if media_rows:
+            with self.store.db:
+                self.store.db.executemany(
+                    """INSERT INTO forward_media(id,seq,file,url,kind) VALUES(?,?,?,?,?)
+                       ON CONFLICT(id,seq) DO UPDATE SET
+                         file=COALESCE(excluded.file, file),
+                         url=COALESCE(excluded.url, url)""",
+                    media_rows,
+                )
+        return {"forward_id": row["id"], "messages": messages}
+
+    async def incoming(self, e, peers, arrived, *, prefetched=None):
         mid = str(e["message_id"])
         if self.store.event(mid):
             return
@@ -216,6 +484,7 @@ class Router:
         normal = has_chat_content(e["message"])
         real_at = False
         assets = []
+        forwards = []
         for seg in e["message"]:
             typ = seg["type"]
             d = seg["data"]
@@ -262,12 +531,38 @@ class Router:
                     identity = self.media.identity(d.get("file_unique") or file, kind)
                     assets.append((file, kind, identity))
                     val = {"media": identity, "kind": kind}
+            elif typ == "forward":
+                raw_id, inline = forward_source(d)
+                if not raw_id and inline is None:
+                    val = "[转发消息不可用]"
+                else:
+                    key = (
+                        "forward\0" + raw_id
+                        if raw_id
+                        else "forward-inline\0" + encode(inline)
+                    )
+                    fid = hashlib.sha256(key.encode()).hexdigest()
+                    forwards.append(
+                        (fid, raw_id, encode(inline) if inline is not None else None)
+                    )
+                    val = {"forward": fid}
             else:
                 val = "[不支持的消息类型]"
             body["content"].append(val)
+        if prefetched is None and len(assets) > 1:
+            unique = list(dict.fromkeys(assets))
+            results = await asyncio.gather(
+                *(self._fetch_asset(f, k, i) for f, k, i in unique)
+            )
+            prefetched = dict(zip(unique, results))
         for file, kind, identity in assets:
             try:
-                blocked = await self.media.receive(file, kind, identity)
+                if prefetched is not None and (file, kind, identity) in prefetched:
+                    blocked, err = prefetched[(file, kind, identity)]
+                    if err is not None:
+                        raise err
+                else:
+                    blocked = await self.media.receive(file, kind, identity)
             except Exception:
                 self.store.record(
                     {"id": mid, "content": ["[不可见消息]"]},
@@ -291,7 +586,11 @@ class Router:
         if quoted and not quoted["system"]:
             owner = json.loads(quoted["body"])["sender"].get("code")
         text = "".join(x for x in body["content"] if isinstance(x, str))
-        op = command(text, owner, self.cfg.agents) if not assets else None
+        op = (
+            command(text, owner, self.cfg.agents)
+            if not assets and not forwards
+            else None
+        )
         if op and not (real_at or owner or op[0]):
             op = None
         if op:
@@ -356,6 +655,7 @@ class Router:
             human=True,
             can_reset=normal or real_at or bool(owner),
             received=arrived,
+            forwards=forwards,
         )
 
     def ensure_worker(self, code, batch=None):

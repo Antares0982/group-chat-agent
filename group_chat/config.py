@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import tomllib
@@ -7,6 +8,8 @@ from pathlib import Path
 
 ASSETS = Path(__file__).parent / "assets"
 CODE = re.compile(r"[a-z][a-z0-9_-]{0,30}")
+DEFAULT_TOOLS = ("view_forward", "view_image")
+DEFAULT_ADAPTIVE_FREQ = 0.8
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,7 @@ class AgentConfig:
     pack: Path
     compact_tokens: int
     effort: str
+    freq: float = DEFAULT_ADAPTIVE_FREQ
 
 
 class Config:
@@ -54,26 +58,43 @@ class Config:
                 raise ValueError("Invalid agent name")
             mode = row.get("sampling_mode", "adaptive")
             probability = None
+            freq = DEFAULT_ADAPTIVE_FREQ
             if mode == "fixed":
                 probability = row.get("probability")
                 if type(probability) not in (int, float) or not 0 <= probability <= 1:
                     raise ValueError(
                         f"{code}: fixed sampling requires a probability between 0 and 1"
                     )
-            elif mode != "adaptive":
+            elif mode == "adaptive":
+                raw_freq = row.get("freq", DEFAULT_ADAPTIVE_FREQ)
+                if (
+                    type(raw_freq) not in (int, float)
+                    or not math.isfinite(raw_freq)
+                    or raw_freq <= 0
+                ):
+                    raise ValueError(
+                        f"{code}: adaptive sampling requires a positive freq"
+                    )
+                freq = float(raw_freq)
+            else:
                 raise ValueError(f"{code}: sampling_mode must be adaptive or fixed")
+            tools = {k for k, v in acl.items() if code in v}
+            for tool_name in DEFAULT_TOOLS:
+                if tool_name not in acl:
+                    tools.add(tool_name)
             self.agents[code] = AgentConfig(
                 code,
                 name,
                 row.get("backend", code),
                 row["model"],
                 tuple(row.get("aliases", ())),
-                tuple(sorted(k for k, v in acl.items() if code in v)),
+                tuple(sorted(tools)),
                 probability,
                 row.get("daily_handoff", False),
                 Path(row.get("sticker_pack", ASSETS / "stickers" / code)),
                 int(row.get("compact_tokens", 150000)),
                 row.get("effort", "low"),
+                freq,
             )
         if len(set(a.name for a in self.agents.values())) != len(self.agents):
             raise ValueError("Duplicate display name")

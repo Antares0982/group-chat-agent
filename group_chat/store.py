@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,digest TEXT,path TEXT,kind 
 CREATE TABLE IF NOT EXISTS reviews(endpoint TEXT,digest TEXT,blocked INTEGER,PRIMARY KEY(endpoint,digest));
 CREATE TABLE IF NOT EXISTS legacy_media_checks(id TEXT PRIMARY KEY,digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS event_media(seq INTEGER,id TEXT,PRIMARY KEY(seq,id));
+CREATE TABLE IF NOT EXISTS forwards(id TEXT PRIMARY KEY,raw_id TEXT,inline TEXT);
+CREATE TABLE IF NOT EXISTS event_forwards(seq INTEGER,id TEXT,PRIMARY KEY(seq,id));
+CREATE TABLE IF NOT EXISTS forward_media(id TEXT,seq INTEGER,file TEXT,url TEXT,kind TEXT,PRIMARY KEY(id,seq));
 """
 
 
@@ -77,6 +80,12 @@ class Store:
             (code, str(mid)),
         ).fetchone()
 
+    def visible_forward(self, code, fid):
+        return self.db.execute(
+            "SELECT f.id,f.raw_id,f.inline,e.seq FROM forwards f JOIN event_forwards ef ON f.id=ef.id JOIN audience a ON a.seq=ef.seq JOIN events e ON e.seq=ef.seq WHERE f.id=? AND a.code=? AND e.system=0 ORDER BY e.seq DESC LIMIT 1",
+            (str(fid), code),
+        ).fetchone()
+
     def count_received(self, mid, reported_at=None):
         with self.db:
             self.db.execute(
@@ -87,9 +96,9 @@ class Store:
             )
 
     def sample_probability(self, code):
-        fixed = self.cfg.agents[code].fixed_probability
-        if fixed is not None:
-            return fixed
+        agent = self.cfg.agents[code]
+        if agent.fixed_probability is not None:
+            return agent.fixed_probability
         members = self.db.execute("SELECT members FROM group_size").fetchone()[0]
         if not members:
             return 1.0
@@ -99,9 +108,10 @@ class Store:
         active = self.db.execute(
             "SELECT count(*) FROM counted_messages WHERE proactive_agent=?", (code,)
         ).fetchone()[0]
-        if active * members <= 2 * total:
+        effective = members + len(self.cfg.agents) - 1
+        if active * effective <= agent.freq * total:
             return 1.0
-        return 2 * total / (active * members)
+        return agent.freq * total / (active * effective)
 
     def record(
         self,
@@ -115,6 +125,7 @@ class Store:
         received=None,
         receipt=None,
         countable=False,
+        forwards=(),
     ):
         now = time.time() if received is None else received
         with self.db:
@@ -128,11 +139,24 @@ class Store:
                 "INSERT INTO events(mid,body,received,human,epoch,system) VALUES(?,?,?,?,?,?)",
                 (body["id"], encode(body), now, human, epoch, system),
             ).lastrowid
+            for fid, raw_id, inline in forwards:
+                self.db.execute(
+                    """INSERT INTO forwards(id,raw_id,inline) VALUES(?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET
+                         raw_id=COALESCE(excluded.raw_id, raw_id),
+                         inline=COALESCE(excluded.inline, inline)""",
+                    (fid, raw_id, inline),
+                )
             for item in body.get("content", []):
                 if isinstance(item, dict) and "media" in item:
                     self.db.execute(
                         "INSERT OR IGNORE INTO event_media VALUES(?,?)",
                         (seq, item["media"]),
+                    )
+                if isinstance(item, dict) and "forward" in item:
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO event_forwards VALUES(?,?)",
+                        (seq, item["forward"]),
                     )
             for code, p in audience.items():
                 self.db.execute(
@@ -208,7 +232,7 @@ class Store:
             (count, now + delay if delay else 0, code),
         )
 
-    def claim(self, code, now=None):
+    def claim(self, code, now=None, *, has_inflight=None):
         now = time.time() if now is None else now
         with self.db:
             if self.db.execute(
@@ -235,6 +259,8 @@ class Store:
                     deadline, state["last"] + self.cfg.interval, state["until"]
                 )
             if now < deadline:
+                return None
+            if has_inflight and has_inflight(deadline):
                 return None
             if priority < 2 and random.random() >= self.sample_probability(code):
                 self.db.execute(

@@ -115,13 +115,17 @@ class Participation(IsolatedAsyncioTestCase):
         db = self.store.db
         db.executemany(
             "INSERT INTO counted_messages VALUES(?,?)",
-            [(str(i), "a" if i < 8 else "b" if i < 12 else None) for i in range(19)],
+            [(str(i), "a" if i < 8 else "b" if i < 9 else None) for i in range(19)],
         )
         self.assertEqual(self.store.sample_probability("a"), 1)
         db.execute("UPDATE group_size SET members=10")
+        # Warmup threshold stays 2 * members (20), regardless of agent count.
         self.assertEqual(self.store.sample_probability("a"), 1)
         self.store.count_received("20")
-        self.assertEqual(self.store.sample_probability("a"), 0.5)
+        # effective = members (10) + len(agents) (2) - 1 = 11, default freq = 0.8
+        # a: active=8, total=20 -> 0.8 * 20 / (8 * 11) = 16 / 88 = 2 / 11
+        # b: active=1, total=20 -> 1 * 11 = 11 <= 16 -> 1.0
+        self.assertAlmostEqual(self.store.sample_probability("a"), 16 / 88)
         self.assertEqual(self.store.sample_probability("b"), 1)
         self.store.record(
             {"id": "trigger", "content": []},
@@ -130,7 +134,7 @@ class Participation(IsolatedAsyncioTestCase):
             can_reset=True,
             received=100,
         )
-        with patch("group_chat.store.random.random", return_value=0.5):
+        with patch("group_chat.store.random.random", return_value=16 / 88):
             self.assertIsNone(self.store.claim("a", 115))
             self.assertIsNone(self.store.claim("a", 999))
             self.assertTrue(self.store.claim("b", 115))
@@ -151,9 +155,42 @@ class Participation(IsolatedAsyncioTestCase):
         )
         with patch("group_chat.store.random.random", side_effect=AssertionError):
             self.assertTrue(self.store.claim("a", 121)["required"])
-        for i in range(21, 41):
+        for i in range(21, 111):
             self.store.count_received(str(i))
         self.assertEqual(self.store.sample_probability("a"), 1)
+
+    def test_custom_adaptive_freq_and_agent_count_formula(self):
+        self.store.cfg = Config(
+            {
+                "group": 123,
+                "workdir": str(self.root),
+                "agents": {
+                    "gpt": {"name": "GPT", "model": "mock"},
+                    "gemini": {
+                        "name": "Gemini",
+                        "model": "mock",
+                        "sampling_mode": "adaptive",
+                        "freq": 0.4,
+                    },
+                    "deepseek": {"name": "DeepSeek", "model": "mock"},
+                },
+            }
+        )
+        self.store.db.execute("UPDATE group_size SET members=10")
+        # effective = 10 + 3 - 1 = 12, total = 20 (>= 2 * 10)
+        self.store.db.executemany(
+            "INSERT INTO counted_messages VALUES(?,?)",
+            [
+                (str(i), "gpt" if i < 2 else "gemini" if i < 4 else None)
+                for i in range(20)
+            ],
+        )
+        # gpt: freq=0.8 -> 0.8 * 20 / (2 * 12) = 16 / 24 = 2 / 3
+        self.assertAlmostEqual(self.store.sample_probability("gpt"), 16 / 24)
+        # gemini: freq=0.4 -> 0.4 * 20 / (2 * 12) = 8 / 24 = 1 / 3
+        self.assertAlmostEqual(self.store.sample_probability("gemini"), 8 / 24)
+        # deepseek: active=0 -> 1.0
+        self.assertEqual(self.store.sample_probability("deepseek"), 1.0)
 
     def test_fixed_sampling_uses_one_draw_per_ordinary_batch(self):
         self.store.cfg = Config(
@@ -220,11 +257,49 @@ class Participation(IsolatedAsyncioTestCase):
                 agent(sampling_mode="fixed", probability=p).fixed_probability, p
             )
         self.assertIsNone(agent(probability=0.1).fixed_probability)
+        self.assertEqual(agent().freq, 0.8)
+        self.assertEqual(agent(freq=0.4).freq, 0.4)
+        self.assertEqual(agent(sampling_mode="adaptive", freq=2).freq, 2.0)
+        for f in (0, -0.5, None, True, float("nan"), float("inf"), "0.4"):
+            with self.subTest(freq=f), self.assertRaises(ValueError):
+                agent(freq=f)
         for p in (None, True, -1, 1.01, float("nan"), "0.1"):
             with self.subTest(p=p), self.assertRaises(ValueError):
                 agent(sampling_mode="fixed", probability=p)
         with self.assertRaises(ValueError):
             agent(sampling_mode="unknown")
+        # Default tools enabled for all agents unless overridden in [tools].
+        self.assertEqual(agent().tools, ("view_forward", "view_image"))
+        overridden = Config(
+            {
+                "group": 123,
+                "workdir": str(self.root),
+                "agents": {
+                    "a": {"name": "A", "model": "mock"},
+                    "b": {"name": "B", "model": "mock"},
+                },
+                "tools": {"view_image": ["a"]},
+            }
+        )
+        self.assertEqual(overridden.agents["a"].tools, ("view_forward", "view_image"))
+        self.assertEqual(overridden.agents["b"].tools, ("view_forward",))
+
+        import tomllib
+
+        example = Config(
+            tomllib.loads(
+                (
+                    Path(__file__).resolve().parents[1] / "config.example.toml"
+                ).read_text()
+            )
+        )
+        self.assertIsNone(example.agents["gemini"].fixed_probability)
+        self.assertEqual(example.agents["gemini"].freq, 0.4)
+        self.assertEqual(example.agents["gpt"].freq, 0.8)
+        self.assertEqual(example.agents["deepseek"].freq, 0.8)
+        for agent_cfg in example.agents.values():
+            self.assertIn("view_image", agent_cfg.tools)
+            self.assertIn("view_forward", agent_cfg.tools)
 
     async def test_daily_member_lookup_persists_across_restart_and_failure(self):
         self.bot.call.return_value = {"group_id": 123, "member_count": 50}

@@ -1,8 +1,9 @@
+import asyncio
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from PIL import Image
 
 from group_chat.config import Config
@@ -197,3 +198,132 @@ class GatewayBehavior(IsolatedAsyncioTestCase):
         await w.command("operator_handoff")
         w.backend.ask.assert_awaited_once()
         w.client.call.assert_not_awaited()
+
+    async def test_five_images_concurrent_moderation_and_single_ordered_batch(self):
+        started = {}
+        gates = {}
+        all_started = asyncio.Event()
+        active = 0
+        peak = 0
+
+        async def slow_receive(file, kind, identity):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            gate = gates.setdefault(file, asyncio.Event())
+            started[file] = True
+            if len(started) == 5:
+                all_started.set()
+            try:
+                await gate.wait()
+                return False
+            finally:
+                active -= 1
+
+        self.gateway.media.receive = slow_receive
+        ingest = asyncio.create_task(self.gateway.ingest())
+        try:
+            times = iter([100.0, 100.2, 100.4, 100.6, 100.8])
+            with patch("group_chat.router.time.time", side_effect=lambda: next(times)):
+                for i in range(1, 6):
+                    self.gateway.receive(
+                        {
+                            "post_type": "message",
+                            "message_type": "group",
+                            "group_id": 123,
+                            "self_id": 99,
+                            "message_id": str(i),
+                            "user_id": 42,
+                            "sender": {"nickname": "Burst"},
+                            "message": [
+                                {
+                                    "type": "image",
+                                    "data": {"file": f"img-{i}", "sub_type": 0},
+                                }
+                            ],
+                        }
+                    )
+            await asyncio.wait_for(all_started.wait(), 2)
+            # All 5 images prefetch/moderate concurrently.
+            self.assertEqual(peak, 5)
+
+            # Release images 1, 2, 3 and 5 while image 4 is still moderating past 15s.
+            for name in ("img-1", "img-2", "img-3", "img-5"):
+                gates[name].set()
+            for _ in range(20):
+                if self.store.event("3"):
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNotNone(self.store.event("3"))
+            # Image 5 finished moderating before image 4, but commit preserves FIFO order.
+            self.assertIsNone(self.store.event("4"))
+            self.assertIsNone(self.store.event("5"))
+
+            # Past 15s deadline (116.0 >= 100.0 + 15), claim still waits for image 4 & 5.
+            self.assertIsNone(
+                self.store.claim("a", 116.0, has_inflight=self.gateway.has_inflight)
+            )
+
+            # Release image 4 -> images 4 and 5 commit in order.
+            gates["img-4"].set()
+            await asyncio.wait_for(self.gateway.queue.join(), 2)
+            batch = self.store.claim("a", 116.0, has_inflight=self.gateway.has_inflight)
+            self.assertIsNotNone(batch)
+            self.assertEqual(
+                [m["id"] for m in batch["messages"]], ["1", "2", "3", "4", "5"]
+            )
+        finally:
+            ingest.cancel()
+            await asyncio.gather(ingest, return_exceptions=True)
+
+    async def test_inflight_message_after_deadline_does_not_block_ready_batch(self):
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def slow_receive(file, kind, identity):
+            entered.set()
+            await gate.wait()
+            return False
+
+        self.gateway.media.receive = slow_receive
+        ingest = asyncio.create_task(self.gateway.ingest())
+        try:
+            with patch("group_chat.router.time.time", return_value=100.0):
+                self.gateway.receive(
+                    {
+                        "post_type": "message",
+                        "message_type": "group",
+                        "group_id": 123,
+                        "self_id": 99,
+                        "message_id": "1",
+                        "user_id": 42,
+                        "sender": {"nickname": "U"},
+                        "message": [{"type": "text", "data": {"text": "first"}}],
+                    }
+                )
+            await asyncio.wait_for(self.gateway.queue.join(), 2)
+            with patch("group_chat.router.time.time", return_value=116.0):
+                self.gateway.receive(
+                    {
+                        "post_type": "message",
+                        "message_type": "group",
+                        "group_id": 123,
+                        "self_id": 99,
+                        "message_id": "2",
+                        "user_id": 42,
+                        "sender": {"nickname": "U"},
+                        "message": [
+                            {"type": "image", "data": {"file": "late", "sub_type": 0}}
+                        ],
+                    }
+                )
+            await asyncio.wait_for(entered.wait(), 2)
+            # Msg 1's deadline is 115.0; Msg 2 arrived at 116.0 > 115.0 so it does not starve Msg 1.
+            batch = self.store.claim("a", 116.5, has_inflight=self.gateway.has_inflight)
+            self.assertIsNotNone(batch)
+            self.assertEqual([m["id"] for m in batch["messages"]], ["1"])
+            gate.set()
+            await asyncio.wait_for(self.gateway.queue.join(), 2)
+        finally:
+            ingest.cancel()
+            await asyncio.gather(ingest, return_exceptions=True)

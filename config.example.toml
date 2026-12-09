@@ -17,8 +17,8 @@ compact_tokens = 258000
 name = "哈基米"
 aliases = ["Gemini", "双子", "谷歌娘"]
 model = "gemini-4-hydrogen"
-sampling_mode = "fixed"
-probability = 0.1
+sampling_mode = "adaptive"
+freq = 0.4
 daily_handoff = true
 compact_tokens = 150000
 
@@ -28,10 +28,10 @@ aliases = ["DeepSeek", "深度求索", "鲸鱼", "小鲸鱼"]
 model = "deepseek-flash"
 
 [tools]
+# view_image and view_forward are enabled for all agents by default.
 terminal = ["gpt", "gemini", "deepseek"]
 search_web = ["gemini", "deepseek"]
 fetch_url = ["gemini", "deepseek"]
-view_image = ["gpt", "gemini", "deepseek"]
 generate_image = ["gpt", "gemini", "deepseek"]
 list_images = ["gpt", "gemini", "deepseek"]
 send_image = ["gpt", "gemini", "deepseek"]

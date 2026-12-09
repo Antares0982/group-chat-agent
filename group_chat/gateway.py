@@ -23,7 +23,7 @@ MAX_FRAME = 48 * 1024**2
 class Gateway(Router):
     async def rpc(self, code, op, p):
         if op == "claim":
-            return self.store.claim(code)
+            return self.store.claim(code, has_inflight=self.has_inflight)
         if op == "begin":
             return self.store.begin(code, p["batch"])
         if op == "finish":
@@ -62,6 +62,8 @@ class Gateway(Router):
             return
         if op == "media":
             return base64.b64encode(await self.media.read(code, p["id"])).decode()
+        if op == "forward":
+            return await self.read_forward(code, p["id"])
         if op == "validate_quote":
             return bool(self.store.visible(code, p["mid"]))
         if op == "send":
