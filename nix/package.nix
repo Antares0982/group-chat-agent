@@ -5,7 +5,7 @@ let
   workspace = inputs.uv2nix.lib.workspace.loadWorkspace { workspaceRoot = source; };
   pythonSet =
     (pkgs.callPackage inputs.pyproject-nix.build.packages {
-      python = pkgs.python313;
+      python = pkgs.python314;
     }).overrideScope
       (
         pkgs.lib.composeManyExtensions [

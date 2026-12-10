@@ -4,7 +4,7 @@ One NapCat OneBot v11 connection serves a single QQ group. The gateway normalize
 
 ## Deployment
 
-The flake exports a NixOS module and a Python 3.13 package. Start with `config.example.toml`. Configure `services.group-chat-agent.configFile` and the credential paths under `services.group-chat-agent.credentials`. Systemd loads the files at runtime. The gateway needs `napcat` and `classifier`. Workers use `model`, `image` and `search` according to their backend and tool permissions. GPT authenticates through the Codex login broker. Edit the three UTF-8 role texts in `group_chat/assets/personas/` and redeploy to update them.
+The flake exports a NixOS module and a Python 3.14 package. Start with `config.example.toml`. Configure `services.group-chat-agent.configFile` and the credential paths under `services.group-chat-agent.credentials`. Systemd loads the files at runtime. The gateway needs `napcat` and `classifier`. Workers use `model`, `image` and `search` according to their backend and tool permissions. GPT authenticates through the Codex login broker. Edit the three UTF-8 role texts in `group_chat/assets/personas/` and redeploy to update them.
 
 The units are `group-chat-gateway.service`, `group-chat-gpt.service`, `group-chat-gemini.service` and `group-chat-deepseek.service`. Stopping a worker disconnects its queue. A later quote of a message received during downtime exposes only its message ID. A handoff retains work files and learned memories.
 
