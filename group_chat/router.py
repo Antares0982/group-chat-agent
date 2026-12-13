@@ -505,7 +505,7 @@ class Router:
                 else:
                     try:
                         member = await self.member(target)
-                    except (ValueError, RuntimeError, ConnectionError):
+                    except ValueError, RuntimeError, ConnectionError:
                         member = {}
                     val = {
                         "mention": {
@@ -585,10 +585,16 @@ class Router:
         owner = None
         if quoted and not quoted["system"]:
             owner = json.loads(quoted["body"])["sender"].get("code")
+        direct_bot = real_at or bool(owner)
+        countable = normal or direct_bot
+        user_msg = (uid, direct_bot) if countable else None
+        throttled = self.store.user_throttled(
+            uid, countable=countable, direct=direct_bot
+        )
         text = "".join(x for x in body["content"] if isinstance(x, str))
         op = (
             command(text, owner, self.cfg.agents)
-            if not assets and not forwards
+            if not throttled and not assets and not forwards
             else None
         )
         if op and not (real_at or owner or op[0]):
@@ -596,7 +602,11 @@ class Router:
         if op:
             target, request = op
             seq = self.store.record(
-                {"id": mid, "content": ["[系统命令]"]}, {}, human=True, system=True
+                {"id": mid, "content": ["[系统命令]"]},
+                {},
+                human=True,
+                system=True,
+                user_message=user_msg,
             )
             if not target or not seq:
                 await self.notice("系统", "请引用目标消息，或使用 /命令 名称 [参数]。")
@@ -618,8 +628,8 @@ class Router:
                 self.store.cancel(target, seq)
             await peers[target].send_json({"command": request, "seq": seq})
             return
-        targets = {owner} if owner else set()
-        if real_at and not owner:
+        targets = set() if throttled else ({owner} if owner else set())
+        if real_at and not owner and not throttled:
             try:
                 targets = await self.classify(body)
             except Exception as err:
@@ -638,24 +648,31 @@ class Router:
                 else [item]
             )
         ]
-        audience = {
-            code: (
-                2
-                if owner == code
-                else 3
-                if code in targets
-                else int(normal or real_at or bool(owner))
-            )
-            for code, p in peers.items()
-            if self.online.get(code) is p
-        }
+        if throttled:
+            audience = {
+                code: 0 for code, p in peers.items() if self.online.get(code) is p
+            }
+            LOG.info("user throttled uid=%s mid=%s direct=%s", uid, mid, direct_bot)
+        else:
+            audience = {
+                code: (
+                    2
+                    if owner == code
+                    else 3
+                    if code in targets
+                    else int(normal or real_at or bool(owner))
+                )
+                for code, p in peers.items()
+                if self.online.get(code) is p
+            }
         self.store.record(
             body,
             audience,
             human=True,
-            can_reset=normal or real_at or bool(owner),
+            can_reset=False if throttled else (normal or real_at or bool(owner)),
             received=arrived,
             forwards=forwards,
+            user_message=user_msg,
         )
 
     def ensure_worker(self, code, batch=None):

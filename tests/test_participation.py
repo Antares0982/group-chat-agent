@@ -297,9 +297,40 @@ class Participation(IsolatedAsyncioTestCase):
         self.assertEqual(example.agents["gemini"].freq, 0.4)
         self.assertEqual(example.agents["gpt"].freq, 0.8)
         self.assertEqual(example.agents["deepseek"].freq, 0.8)
+        self.assertEqual(example.direct_trigger_rate, 0.15)
+        self.assertEqual(example.direct_trigger_warmup, 14)
         for agent_cfg in example.agents.values():
             self.assertIn("view_image", agent_cfg.tools)
             self.assertIn("view_forward", agent_cfg.tools)
+
+        def top(**fields):
+            return Config(
+                {
+                    "group": 123,
+                    "workdir": str(self.root),
+                    "agents": {"a": {"name": "A", "model": "mock"}},
+                    **fields,
+                }
+            )
+
+        self.assertEqual(top().direct_trigger_rate, 0.15)
+        self.assertEqual(top().direct_trigger_warmup, 14)
+        self.assertEqual(top(direct_trigger_rate=0.2).direct_trigger_warmup, 10)
+        self.assertEqual(top(direct_trigger_rate=0.1).direct_trigger_warmup, 20)
+        self.assertEqual(top(direct_trigger_rate=1).direct_trigger_warmup, 2)
+        for bad in (
+            0,
+            -0.1,
+            1.01,
+            None,
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            "0.15",
+        ):
+            with self.subTest(direct_trigger_rate=bad), self.assertRaises(ValueError):
+                top(direct_trigger_rate=bad)
 
     async def test_daily_member_lookup_persists_across_restart_and_failure(self):
         self.bot.call.return_value = {"group_id": 123, "member_count": 50}

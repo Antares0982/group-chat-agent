@@ -22,6 +22,8 @@ INSERT OR IGNORE INTO chain VALUES(1,0,0);
 CREATE TABLE IF NOT EXISTS sends(op TEXT PRIMARY KEY,code TEXT NOT NULL,status TEXT NOT NULL,mid TEXT);
 CREATE TABLE IF NOT EXISTS counted_messages(mid TEXT PRIMARY KEY, proactive_agent TEXT) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS proactive_messages ON counted_messages(proactive_agent) WHERE proactive_agent IS NOT NULL;
+CREATE TABLE IF NOT EXISTS user_messages(mid TEXT PRIMARY KEY, uid TEXT NOT NULL, direct INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS user_messages_uid ON user_messages(uid, direct);
 CREATE TABLE IF NOT EXISTS group_size(singleton INTEGER PRIMARY KEY CHECK(singleton=1), started INTEGER NOT NULL, members INTEGER, next_check REAL NOT NULL DEFAULT 0);
 INSERT OR IGNORE INTO group_size(singleton,started) VALUES(1,unixepoch());
 CREATE TABLE IF NOT EXISTS commands(code TEXT,seq INTEGER,command TEXT,PRIMARY KEY(code,seq));
@@ -113,6 +115,21 @@ class Store:
             return 1.0
         return agent.freq * total / (active * effective)
 
+    def user_throttled(self, uid, *, countable=False, direct=False):
+        uid = str(uid)
+        if self.cfg.admin and uid == self.cfg.admin:
+            return False
+        total, hits = self.db.execute(
+            "SELECT count(*), COALESCE(sum(direct), 0) FROM user_messages WHERE uid=?",
+            (uid,),
+        ).fetchone()
+        if countable:
+            total += 1
+            hits += int(bool(direct))
+        if total < self.cfg.direct_trigger_warmup:
+            return False
+        return hits >= self.cfg.direct_trigger_ratio * total
+
     def record(
         self,
         body,
@@ -126,6 +143,7 @@ class Store:
         receipt=None,
         countable=False,
         forwards=(),
+        user_message=None,
     ):
         now = time.time() if received is None else received
         with self.db:
@@ -139,6 +157,12 @@ class Store:
                 "INSERT INTO events(mid,body,received,human,epoch,system) VALUES(?,?,?,?,?,?)",
                 (body["id"], encode(body), now, human, epoch, system),
             ).lastrowid
+            if user_message is not None:
+                uid, direct = user_message
+                self.db.execute(
+                    "INSERT OR IGNORE INTO user_messages(mid,uid,direct) VALUES(?,?,?)",
+                    (body["id"], str(uid), int(bool(direct))),
+                )
             for fid, raw_id, inline in forwards:
                 self.db.execute(
                     """INSERT INTO forwards(id,raw_id,inline) VALUES(?,?,?)

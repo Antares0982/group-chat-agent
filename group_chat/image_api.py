@@ -153,7 +153,7 @@ async def request_image(key_file, endpoint, body):
                     raw.extend(chunk)
                     if len(raw) > ENCODED_LIMIT + 262144:
                         raise ValueError("生图响应超出大小限制。")
-        except (aiohttp.ClientError, TimeoutError, OSError):
+        except aiohttp.ClientError, TimeoutError, OSError:
             raise ValueError(
                 "OpenAI 生图连接失败或超时，结果未知，不要自动重试。"
             ) from None
@@ -162,5 +162,5 @@ async def request_image(key_file, endpoint, body):
         if not isinstance(encoded, str) or len(encoded) > ENCODED_LIMIT:
             raise ValueError
         return base64.b64decode(encoded, validate=True)
-    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+    except KeyError, IndexError, TypeError, ValueError, RecursionError:
         raise ValueError("OpenAI 未返回有效图片；不要自动重试。") from None

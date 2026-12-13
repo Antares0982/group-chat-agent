@@ -128,3 +128,319 @@ class Routing(IsolatedAsyncioTestCase):
         )
         self.assertIsNone(command("/prompt b set x", None, self.cfg.agents))
         self.assertEqual(command("/model b", None, self.cfg.agents), ("b", "/model"))
+
+
+class DirectTriggerThrottle(IsolatedAsyncioTestCase):
+    def make_router(self, db_path, **extra):
+        cfg = Config(
+            {
+                "group": "123",
+                "workdir": self.tmp.name,
+                "admin": "999",
+                "agents": {k: {"name": k, "model": "mock"} for k in "abc"},
+                **extra,
+            }
+        )
+        store = Store(db_path, cfg)
+        r = Router(cfg, store, AsyncMock(), Path(self.tmp.name))
+        r.online = {c: AsyncMock(closed=False) for c in "abc"}
+        r.self_id = "222"
+        r.classify = AsyncMock(return_value={"a"})
+        r.reaction = AsyncMock()
+        r.notice = AsyncMock()
+        return cfg, store, r
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg, self.store, self.r = self.make_router(":memory:")
+        self.addCleanup(self.store.db.close)
+
+    async def send(self, mid, uid, segments, arrived=50, *, r=None):
+        router = r or self.r
+        event = {
+            "message_id": str(mid),
+            "user_id": int(uid),
+            "sender": {"nickname": f"u{uid}"},
+            "message": segments,
+        }
+        await router.incoming(event, router.online.copy(), arrived)
+
+    def priorities(self, mid, *, store=None):
+        st = store or self.store
+        return dict(
+            st.db.execute(
+                "SELECT code,priority FROM audience WHERE seq=(SELECT seq FROM events WHERE mid=?)",
+                (str(mid),),
+            )
+        )
+
+    def seed_agent_msg(self, mid="agent-1", code="a", *, store=None):
+        st = store or self.store
+        st.record(
+            {
+                "id": mid,
+                "sender": {"kind": "agent", "code": code, "name": code},
+                "content": ["hello"],
+            },
+            {c: 0 for c in "abc"},
+            human=False,
+            received=1,
+        )
+
+    async def test_warmup_threshold_downgrade_and_recovery(self):
+        self.seed_agent_msg()
+        text = [{"type": "text", "data": {"text": "normal"}}]
+        at_bot = [
+            {"type": "at", "data": {"qq": "222"}},
+            {"type": "text", "data": {"text": "ping"}},
+        ]
+        reply_bot = [
+            {"type": "reply", "data": {"id": "agent-1"}},
+            {"type": "text", "data": {"text": "re"}},
+        ]
+        # Warmup for default 0.15 is ceil(2 / 0.15) = 14.
+        # 11 normal + 1 @bot + 1 reply = 13 messages -> all allowed during warmup.
+        for i in range(1, 12):
+            await self.send(f"n{i}", 42, text, arrived=10 + i)
+            self.assertEqual(self.priorities(f"n{i}"), {"a": 1, "b": 1, "c": 1})
+        await self.send("d12", 42, at_bot, arrived=30)
+        self.assertEqual(self.priorities("d12"), {"a": 3, "b": 1, "c": 1})
+        self.assertEqual(self.r.classify.await_count, 1)
+        await self.send("d13", 42, reply_bot, arrived=31)
+        self.assertEqual(self.priorities("d13"), {"a": 2, "b": 1, "c": 1})
+
+        # Clear pending candidates so we can check whether throttled messages trigger claim().
+        with self.store.db:
+            self.store.db.execute("UPDATE audience SET used=1")
+            self.store.db.execute("UPDATE chain SET hops=3")
+
+        # Message 14 is @bot: total=14 >= 14, direct=3 >= 0.15*14 (2.1) -> throttled!
+        await self.send("d14", 42, at_bot, arrived=40)
+        self.assertEqual(self.r.classify.await_count, 1)
+        self.r.reaction.assert_not_awaited()
+        self.assertEqual(self.priorities("d14"), {"a": 0, "b": 0, "c": 0})
+        self.assertEqual(
+            self.store.db.execute("SELECT hops FROM chain").fetchone()[0], 3
+        )
+        body14 = self.store.event("d14")["body"]
+        self.assertIn('"unresolved"', body14)
+        self.assertNotIn("222", body14)
+        self.assertIsNone(self.store.claim("a", 100))
+
+        # Stickers, QQ faces, and blocked images cannot dilute the denominator.
+        for i in range(25):
+            await self.send(
+                f"stk{i}",
+                42,
+                [
+                    {"type": "image", "data": {"sub_type": 1}},
+                    {"type": "face", "data": {"id": 1}},
+                ],
+                arrived=41 + i,
+            )
+            self.assertEqual(self.priorities(f"stk{i}"), {"a": 0, "b": 0, "c": 0})
+        self.r.media.receive = AsyncMock(return_value=True)
+        await self.send(
+            "blk1",
+            42,
+            [
+                {"type": "text", "data": {"text": "blocked"}},
+                {"type": "image", "data": {"file": "bad", "sub_type": 0}},
+            ],
+            arrived=70,
+        )
+        self.assertTrue(self.store.event("blk1")["system"])
+        self.assertEqual(
+            tuple(
+                self.store.db.execute(
+                    "SELECT count(*), sum(direct) FROM user_messages WHERE uid='42'"
+                ).fetchone()
+            ),
+            (14, 3),
+        )
+
+        # Reply to bot and reply+@bot while throttled: downgraded & counted once each.
+        await self.send("d15", 42, reply_bot, arrived=71)
+        self.assertEqual(self.priorities("d15"), {"a": 0, "b": 0, "c": 0})
+        await self.send(
+            "d16",
+            42,
+            [
+                {"type": "reply", "data": {"id": "agent-1"}},
+                {"type": "at", "data": {"qq": "222"}},
+                {"type": "text", "data": {"text": "both"}},
+            ],
+            arrived=72,
+        )
+        self.assertEqual(self.priorities("d16"), {"a": 0, "b": 0, "c": 0})
+        self.assertEqual(self.r.classify.await_count, 1)
+        self.assertEqual(
+            tuple(
+                self.store.db.execute(
+                    "SELECT count(*), sum(direct) FROM user_messages WHERE uid='42'"
+                ).fetchone()
+            ),
+            (16, 5),
+        )
+
+        # Slash commands while throttled are intercepted and downgraded.
+        await self.send(
+            "cmd1", 42, [{"type": "text", "data": {"text": "/status a"}}], arrived=73
+        )
+        await self.send(
+            "cmd2",
+            42,
+            [
+                {"type": "at", "data": {"qq": "222"}},
+                {"type": "text", "data": {"text": " /new a"}},
+            ],
+            arrived=74,
+        )
+        await self.send(
+            "cmd3",
+            42,
+            [
+                {"type": "reply", "data": {"id": "agent-1"}},
+                {"type": "text", "data": {"text": "/stop"}},
+            ],
+            arrived=75,
+        )
+        for mid in ("cmd1", "cmd2", "cmd3"):
+            self.assertEqual(self.store.event(mid)["system"], 0)
+            self.assertEqual(self.priorities(mid), {"a": 0, "b": 0, "c": 0})
+        self.r.online["a"].send_json.assert_not_awaited()
+        self.r.notice.assert_not_awaited()
+
+        # Fresh user 50: test exact 3/20 == 0.15 boundary and recovery at 3/21.
+        for i in range(1, 12):
+            await self.send(f"u50-n{i}", 50, text, arrived=100 + i)
+        for i in range(12, 15):
+            await self.send(f"u50-d{i}", 50, at_bot, arrived=100 + i)
+        # 3/14 throttled; send 6 normal msgs -> 3/15 .. 3/20 all >= 0.15 -> still throttled.
+        for i in range(15, 21):
+            await self.send(f"u50-n{i}", 50, text, arrived=100 + i)
+            self.assertEqual(self.priorities(f"u50-n{i}"), {"a": 0, "b": 0, "c": 0})
+        # 21st normal msg -> 3/21 < 0.15 -> recovers immediately and resets chain!
+        with self.store.db:
+            self.store.db.execute("UPDATE chain SET hops=3")
+        await self.send("u50-n21", 50, text, arrived=130)
+        self.assertEqual(self.priorities("u50-n21"), {"a": 1, "b": 1, "c": 1})
+        self.assertEqual(
+            self.store.db.execute("SELECT hops FROM chain").fetchone()[0], 0
+        )
+
+    async def test_admin_exempt_and_passive_context_visibility(self):
+        at_bot = [
+            {"type": "at", "data": {"qq": "222"}},
+            {"type": "text", "data": {"text": "admin ping"}},
+        ]
+        # Admin sends 20 consecutive @bot messages + slash command -> never throttled.
+        for i in range(1, 21):
+            await self.send(f"adm{i}", 999, at_bot, arrived=10 + i)
+            self.assertEqual(self.priorities(f"adm{i}"), {"a": 3, "b": 1, "c": 1})
+        self.assertEqual(self.r.classify.await_count, 20)
+        await self.send(
+            "adm-cmd",
+            999,
+            [{"type": "text", "data": {"text": "/status a"}}],
+            arrived=40,
+        )
+        self.assertEqual(self.store.event("adm-cmd")["system"], 1)
+        self.r.online["a"].send_json.assert_awaited_once()
+
+        # Throttled user 42's message does not wake agents, but stays visible as context
+        # when another non-throttled user 43 triggers a turn.
+        with self.store.db:
+            self.store.db.execute("UPDATE audience SET used=1")
+            self.store.db.executemany(
+                "INSERT INTO user_messages VALUES(?,?,?)",
+                [(f"seed{i}", "42", 1 if i < 5 else 0) for i in range(15)],
+            )
+        await self.send(
+            "t-msg", 42, [{"type": "text", "data": {"text": "background"}}], arrived=100
+        )
+        self.assertEqual(self.priorities("t-msg"), {"a": 0, "b": 0, "c": 0})
+        self.assertIsNone(self.store.claim("a", 200))
+        await self.send(
+            "other-msg",
+            43,
+            [{"type": "text", "data": {"text": "wake up"}}],
+            arrived=110,
+        )
+        self.assertEqual(self.priorities("other-msg"), {"a": 1, "b": 1, "c": 1})
+        with patch("group_chat.store.random.random", return_value=0):
+            batch = self.store.claim("a", 200)
+        self.assertIsNotNone(batch)
+        self.assertEqual([m["id"] for m in batch["messages"]], ["t-msg", "other-msg"])
+
+    async def test_sticker_reply_to_bot_counts_and_exact_decimal_boundary(self):
+        # 0.14 * 50 == 7.000000000000001 in IEEE 754 float; must still throttle at 7/50.
+        _, store, r = self.make_router(":memory:", direct_trigger_rate=0.14)
+        self.addCleanup(store.db.close)
+        self.seed_agent_msg(store=store)
+        with store.db:
+            store.db.executemany(
+                "INSERT INTO user_messages VALUES(?,?,?)",
+                [(f"m{i}", "42", 1 if i < 6 else 0) for i in range(49)],
+            )
+        # 50th message is a sticker-only reply to bot: counts as direct=7, total=50 -> throttled!
+        await self.send(
+            "stk-reply",
+            42,
+            [
+                {"type": "reply", "data": {"id": "agent-1"}},
+                {"type": "image", "data": {"sub_type": 1}},
+            ],
+            arrived=100,
+            r=r,
+        )
+        self.assertEqual(
+            self.priorities("stk-reply", store=store), {"a": 0, "b": 0, "c": 0}
+        )
+        self.assertEqual(
+            tuple(
+                store.db.execute(
+                    "SELECT count(*), sum(direct) FROM user_messages WHERE uid='42'"
+                ).fetchone()
+            ),
+            (50, 7),
+        )
+
+    async def test_counts_start_after_deployment_and_persist_across_restart(self):
+        db_path = Path(self.tmp.name) / "persist.sqlite"
+        _, store1, r1 = self.make_router(db_path)
+        # Pre-existing events without user_messages (migrated history) do not count.
+        for i in range(20):
+            store1.record(
+                {
+                    "id": f"legacy-{i}",
+                    "sender": {"kind": "user", "id": "42", "name": "u42"},
+                    "content": [
+                        {"mention": {"kind": "agent", "code": "a", "name": "a"}}
+                    ],
+                },
+                {"a": 0, "b": 0, "c": 0},
+                human=True,
+                received=i,
+            )
+        at_bot = [
+            {"type": "at", "data": {"qq": "222"}},
+            {"type": "text", "data": {"text": "hi"}},
+        ]
+        # First 13 live @bot messages stay in warmup (legacy events ignored).
+        for i in range(13):
+            await self.send(f"live-{i}", 42, at_bot, arrived=100 + i, r=r1)
+            self.assertEqual(
+                self.priorities(f"live-{i}", store=store1), {"a": 3, "b": 1, "c": 1}
+            )
+        store1.db.close()
+
+        # Reopen after restart: 14th message hits ceil(2/0.15)=14 and throttles immediately.
+        _, store2, r2 = self.make_router(db_path)
+        self.addCleanup(store2.db.close)
+        await self.send("live-13", 42, at_bot, arrived=200, r=r2)
+        self.assertEqual(
+            self.priorities("live-13", store=store2), {"a": 0, "b": 0, "c": 0}
+        )
+        r2.classify.assert_not_awaited()

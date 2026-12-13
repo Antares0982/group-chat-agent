@@ -1,6 +1,7 @@
 group = "123456"
 workdir = "/var/lib/group-chat-work"
 summary_time = "05:00"
+direct_trigger_rate = 0.15
 
 [classifier]
 base_url = "https://api.openai.com/v1"

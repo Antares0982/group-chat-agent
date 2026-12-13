@@ -4,12 +4,14 @@ import re
 import tomllib
 from dataclasses import dataclass
 from datetime import time
+from fractions import Fraction
 from pathlib import Path
 
 ASSETS = Path(__file__).parent / "assets"
 CODE = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 DEFAULT_TOOLS = ("view_forward", "view_image")
 DEFAULT_ADAPTIVE_FREQ = 0.8
+DEFAULT_DIRECT_TRIGGER_RATE = 0.15
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,16 @@ class Config:
         self.max_entries = int(raw.get("memory_entries", 50))
         self.max_chars = int(raw.get("memory_chars", 40))
         self.timeout = int(raw.get("task_timeout", 3600))
+        raw_direct_rate = raw.get("direct_trigger_rate", DEFAULT_DIRECT_TRIGGER_RATE)
+        if (
+            type(raw_direct_rate) not in (int, float)
+            or not math.isfinite(raw_direct_rate)
+            or not 0 < raw_direct_rate <= 1
+        ):
+            raise ValueError("direct_trigger_rate must be a finite number in (0, 1]")
+        self.direct_trigger_rate = float(raw_direct_rate)
+        self.direct_trigger_ratio = Fraction(str(raw_direct_rate))
+        self.direct_trigger_warmup = math.ceil(Fraction(2) / self.direct_trigger_ratio)
         self.agents = {}
         acl = raw.get("tools", {})
         for code, row in raw["agents"].items():
