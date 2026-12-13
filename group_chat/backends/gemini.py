@@ -20,7 +20,7 @@ class Backend:
         self.app = app
         self.state = app.state
         self.bridge = ToolBridge(self.state.root, app.agent.tools)
-        self.acp = ACP(self.state.root, revoke_tools=self.bridge.revoke)
+        self.acp = ACP(self.state.root, bridge=self.bridge)
         self.sid = None
         self.options = []
 

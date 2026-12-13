@@ -82,6 +82,37 @@ for line in sys.stdin:
         confirm = json.loads(sys.stdin.readline())
         if confirm["result"]["outcome"]["outcome"] != "cancelled":
             raise SystemExit("Unexpected approval")
+        if text == "test permissions":
+            for target, name, allowed in [
+                (sid, "mcp_group_tools_view_image", True),
+                ("other", "mcp_group_tools_view_image", False),
+                (sid, "mcp_group_tools_send_image", False),
+                (sid, "mcp_other_view_image", False),
+                (sid, "run_command", False),
+            ]:
+                send(
+                    method="session/request_permission",
+                    id=1000,
+                    params={
+                        "sessionId": target,
+                        "toolCall": {
+                            "name": name,
+                            "title": "Run mcp_group_tools_view_image",
+                        },
+                        "options": [
+                            {"optionId": "always", "kind": "allow_always"},
+                            {"optionId": "once", "kind": "allow_once"},
+                        ],
+                    },
+                )
+                outcome = json.loads(sys.stdin.readline())["result"]["outcome"]
+                expected = (
+                    {"outcome": "selected", "optionId": "once"}
+                    if allowed
+                    else {"outcome": "cancelled"}
+                )
+                if outcome != expected:
+                    raise SystemExit("Unexpected permission outcome")
         update("agent_message_chunk", sid, content={"type": "text", "text": "interim"})
         update("tool_call", sid, toolCallId="42")
         update("agent_thought_chunk", sid, content={"type": "text", "text": "thought"})

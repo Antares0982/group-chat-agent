@@ -20,9 +20,9 @@ class ACPError(Exception):
 
 
 class ACP:
-    def __init__(self, root, *, revoke_tools=None):
+    def __init__(self, root, *, bridge=None):
         self.root = root
-        self.revoke_tools = revoke_tools
+        self.bridge = bridge
         # Never discover project settings or hooks in the model-writable workspace.
         self.cwd = root / "acp-workspace"
         self.process = None
@@ -102,8 +102,25 @@ class ACP:
         )
         await stream.drain()
 
+    def permission(self, session_id, request):
+        # agy names stdio MCP calls mcp_<server>_<tool>. Its human-readable
+        # title and arguments are not authorization data.
+        name = request.get("toolCall", {}).get("name")
+        if (
+            session_id
+            and request.get("sessionId") == session_id
+            and self.bridge is not None
+            and self.bridge.env is not None
+            and any(name == f"mcp_group_tools_{tool}" for tool in self.bridge.names)
+        ):
+            for option in request.get("options", []):
+                if option.get("kind") == "allow_once" and option.get("optionId"):
+                    return {"outcome": "selected", "optionId": option["optionId"]}
+        return {"outcome": "cancelled"}
+
     async def request(self, method, params, update=None):
         self.seq += 1
+        active = params.get("sessionId") if method == "session/prompt" else None
         try:
             async with asyncio.timeout(None if method == "session/prompt" else 60):
                 await self.send(id=self.seq, method=method, params=params)
@@ -114,11 +131,11 @@ class ACP:
                     msg = json.loads(line)
                     if "method" in msg:
                         if "id" in msg:
-                            # Only pre-authorized MCP tools may run unattended.
                             if msg["method"] == "session/request_permission":
+                                outcome = self.permission(active, msg.get("params", {}))
                                 await self.send(
                                     id=msg["id"],
-                                    result={"outcome": {"outcome": "cancelled"}},
+                                    result={"outcome": outcome},
                                 )
                             else:
                                 await self.send(
@@ -143,8 +160,8 @@ class ACP:
             raise
         except BaseException:
             if method == "session/prompt":
-                if self.revoke_tools:
-                    await self.revoke_tools()
+                if self.bridge:
+                    await self.bridge.revoke()
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
                         self.send(

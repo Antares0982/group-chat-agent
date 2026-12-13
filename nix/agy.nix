@@ -16,7 +16,7 @@ let
       toolPermission = "request-review";
       allowNonWorkspaceAccess = false;
       permissions = {
-        allow = [ "mcp(group_tools/*)" ];
+        ask = [ "mcp(*)" ];
         deny = [
           "read_file(*)"
           "write_file(*)"

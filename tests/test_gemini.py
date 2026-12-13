@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 from group_chat.backends.acp import check_login
 from group_chat.config import Config
 from group_chat.mcp import call
-from group_chat.tools import Tools
+from group_chat.tools import Tools, current
 from group_chat.worker import State, Worker
 
 
@@ -60,6 +60,26 @@ class GeminiACP(IsolatedAsyncioTestCase):
 
     async def test_login_required(self):
         self.assertEqual(await check_login(), 1)
+
+    async def test_approve_only_active_registered_mcp_calls_once(self):
+        env = Tools(
+            self.worker.agent, self.worker.work, self.state, self.worker.client, "a"
+        )
+        lease = current.set(env)
+        try:
+            await self.backend.ask("test permissions")
+        finally:
+            current.reset(lease)
+        acp = self.backend.acp
+        request = {
+            "sessionId": "main",
+            "toolCall": {"name": "mcp_group_tools_view_image"},
+            "options": [{"kind": "allow_once", "optionId": "once"}],
+        }
+        self.assertEqual(acp.permission("main", request), {"outcome": "cancelled"})
+        self.backend.bridge.env = env
+        request["options"][0]["kind"] = "allow_always"
+        self.assertEqual(acp.permission("main", request), {"outcome": "cancelled"})
 
     async def test_migrate_resume_model_and_images(self):
         self.assertIsNone(self.state.get("session"))
