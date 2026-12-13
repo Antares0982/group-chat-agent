@@ -146,6 +146,8 @@ class Worker:
         try:
             if not await self.client.call("begin", batch=batch["id"]):
                 return
+            if hasattr(self.backend, "prepare"):
+                await self.backend.prepare()
             snap = self.snapshot()
             text = encode({"messages": batch["messages"], "background": []})
             if self.state.get("snapshot") != snap:
@@ -208,6 +210,8 @@ class Worker:
                 batch["id"],
                 status,
             )
+            if hasattr(self.backend, "record"):
+                self.backend.record(batch["messages"], raw)
             self.state.put("turn_count", self.state.get("turn_count", 0) + 1)
             (self.state.root / "latest-transcript.md").write_text(
                 "# 最近群聊轮次\n\n" + encode(batch["messages"]) + "\n\n" + raw + "\n"

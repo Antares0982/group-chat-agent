@@ -1,12 +1,97 @@
-"""Codex stdio adapter for tools registered in the worker process."""
+"""MCP stdio adapter for tools registered in the worker process."""
 
 import asyncio
+import contextlib
 import inspect
 import json
+import secrets
 import sys
 from pathlib import Path
+
 from pydantic import create_model
-from .tools import REGISTRY
+
+from .tools import REGISTRY, current, tool_failure
+
+
+class ToolBridge:
+    """Serve whitelisted MCP calls only while the owning turn is live."""
+
+    def __init__(self, root, names):
+        self.root = root
+        self.names = sorted(set(names).intersection(REGISTRY))
+        self.args = ["-I", "-m", "group_chat.mcp", str(root), *self.names]
+        self.env = None
+        self.server = None
+        self.running = set()
+
+    async def start(self):
+        self.token = secrets.token_hex(32)
+        (self.root / "tools.token").write_text(self.token)
+        sock = self.root / "tools.sock"
+        sock.unlink(missing_ok=True)
+        self.server = await asyncio.start_unix_server(
+            self.handle, sock, limit=40 * 1024**2
+        )
+
+    async def revoke(self):
+        self.env = None
+        tasks = list(self.running)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def close(self):
+        if self.server:
+            self.server.close()
+            await self.revoke()
+            await self.server.wait_closed()
+
+    async def dispatch(self, reader):
+        env = self.env
+        token, name, args = json.loads(await reader.readline())
+        if (
+            env is None
+            or self.env is not env
+            or not secrets.compare_digest(token, self.token)
+            or name not in self.names
+        ):
+            raise ValueError("工具当前不可用")
+        lease = current.set(env)
+        try:
+            result = await REGISTRY[name](**args)
+        except ValueError:
+            raise
+        except Exception as err:
+            raise ValueError(tool_failure(name, err)) from err
+        finally:
+            current.reset(lease)
+        extra = result.pop("preview", None)
+        content = [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
+        if extra:
+            content.append(extra)
+        return {"content": content}
+
+    async def handle(self, reader, writer):
+        task = asyncio.current_task()
+        self.running.add(task)
+        try:
+            try:
+                response = await self.dispatch(reader)
+            except Exception as err:
+                message = (
+                    str(err) if isinstance(err, ValueError) else type(err).__name__
+                )
+                response = {
+                    "isError": True,
+                    "content": [{"type": "text", "text": message}],
+                }
+            writer.write((json.dumps(response) + "\n").encode())
+            await writer.drain()
+        finally:
+            self.running.discard(task)
+            writer.close()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
 
 
 def schema(f):

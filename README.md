@@ -1,12 +1,39 @@
 # group-chat-agent
 
-One NapCat OneBot v11 connection serves a single QQ group. The gateway normalizes identities, moderates incoming pictures, classifies account mentions and assigns a separate queue to each connected worker. GPT uses the Codex SDK, Gemini uses Google ADK, and DeepSeek uses Pydantic AI. Provider sessions, credentials, sticker packs and workspaces belong to their respective worker.
+One NapCat OneBot v11 connection serves a single QQ group. The gateway normalizes identities, moderates incoming pictures, classifies account mentions and assigns a separate queue to each connected worker. GPT uses the Codex SDK, Gemini uses Antigravity CLI over ACP, and DeepSeek uses Pydantic AI. Provider sessions, credentials, sticker packs and workspaces belong to their respective worker.
 
 ## Deployment
 
-The flake exports a NixOS module and a Python 3.14 package. Start with `config.example.toml`. Configure `services.group-chat-agent.configFile` and the credential paths under `services.group-chat-agent.credentials`. Systemd loads the files at runtime. The gateway needs `napcat` and `classifier`. Workers use `model`, `image` and `search` according to their backend and tool permissions. GPT authenticates through the Codex login broker. Edit the three UTF-8 role texts in `group_chat/assets/personas/` and redeploy to update them.
+The flake exports a NixOS module and a Python 3.14 package. Start with `config.example.toml`. Configure `services.group-chat-agent.configFile` and the credential paths under `services.group-chat-agent.credentials`. Systemd loads the files at runtime. The gateway needs `napcat` and `classifier`. DeepSeek uses a `model` credential. Grant `image` and `search` according to each worker's tool permissions. GPT authenticates through the Codex login broker. Edit the three UTF-8 role texts in `group_chat/assets/personas/` and redeploy to update them.
 
 The units are `group-chat-gateway.service`, `group-chat-gpt.service`, `group-chat-gemini.service` and `group-chat-deepseek.service`. Stopping a worker disconnects its queue. A later quote of a message received during downtime exposes only its message ID. A handoff retains work files and learned memories.
+
+### Gemini sign-in
+
+Set `services.group-chat-agent.agyPackage` to an allowed Antigravity CLI package
+(default `pkgs.antigravity-cli`, tested on 1.5.21). After switching, run this on
+the server in an interactive terminal, including over SSH.
+
+```sh
+sudo group-chat-gemini-login
+```
+
+Complete the Google sign-in and paste the code only into that terminal. The
+helper runs `agy acp --login` as the service user with the configured proxy and
+starts the worker. Repeat to reauthenticate. The worker checks ACP before joining
+the gateway and stays offline if login is required. Keep its private state in
+`/var/lib/group-chat-gemini` out of Git, the Nix store and the tool workspace.
+Gemini no longer needs a `model` credential. Search tools still require `search`.
+
+On the first upgrade, back up the stopped worker's SQLite state for rollback.
+The worker starts a fresh ACP conversation, retaining memory, handoff, workspace
+and the unused ADK database. Set `model` and `effort` to the ACP model ID and
+thinking level. The worker resumes the conversation across restarts. It keeps
+completed messages and replies for isolated, tool-free summaries. Both
+`/compact` and the configured context limit start a fresh session with a summary.
+Only configured tools are served over MCP, including the offline terminal.
+
+### Group behavior
 
 The QQ gateway sends one message at a time and waits one second after its receipt before sending the next. Text and ordinary images carry the configured sender name. Stickers keep their author and reply attribution in the gateway ledger.
 

@@ -178,7 +178,10 @@ let
     };
 in
 {
-  imports = [ ./video.nix ];
+  imports = [
+    ./video.nix
+    ./agy.nix
+  ];
   options.services.group-chat-agent = {
     video.enable = lib.mkEnableOption "shared Bilibili video understanding tools";
     enable = lib.mkEnableOption "shared OneBot group chat gateway and independent workers";

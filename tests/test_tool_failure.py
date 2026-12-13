@@ -6,14 +6,12 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 from aiohttp import ClientResponseError
-from google.adk.models.google_llm import Gemini
-from google.adk.models.llm_response import LlmResponse
-from google.genai import types
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 
 from group_chat.backends import deepseek
 from group_chat.config import Config
+from group_chat.mcp import call
 from group_chat.worker import State, Worker
 
 URL = "https://example.org/article"
@@ -61,25 +59,25 @@ class ToolFailure(IsolatedAsyncioTestCase):
         )
         self.client.call.assert_any_await("finish", batch="test", status="completed")
 
-    async def test_gemini_continues_after_fetch_error(self):
+    async def gemini(self):
         worker = self.worker("gemini")
+        backend = worker.backend
+        await backend.start()
+        backend.session = AsyncMock()
+        backend.configure = AsyncMock()
+        backend.sid = "test"
 
-        async def model(_model, llm_request, stream=False):
-            last = llm_request.contents[-1].parts[0]
-            if last.function_response:
-                self.assertEqual(last.function_response.name, "fetch_url")
-                self.assertEqual(
-                    last.function_response.response, {"error": "工具服务返回 HTTP 404"}
-                )
-                part = types.Part.from_text(text=ANSWER)
-            else:
-                part = types.Part.from_function_call(
-                    name="fetch_url", args={"url": URL}
-                )
-            yield LlmResponse(content=types.Content(role="model", parts=[part]))
+        async def prompt(*args, **kwargs):
+            reply = await call(self.state.root, "fetch_url", {"url": URL})
+            self.assertTrue(reply["isError"])
+            self.assertEqual(reply["content"][0]["text"], "工具服务返回 HTTP 404")
+            return ANSWER
 
-        with patch.object(Gemini, "generate_content_async", model):
-            await self.expect_reply(worker)
+        backend.prompt = prompt
+        return worker
+
+    async def test_gemini_continues_after_fetch_error(self):
+        await self.expect_reply(await self.gemini())
 
     async def test_deepseek_continues_after_fetch_error(self):
         async def model(messages, info):
@@ -100,28 +98,28 @@ class ToolFailure(IsolatedAsyncioTestCase):
             await self.expect_reply(self.worker("deepseek"))
 
     async def test_cancel_during_gemini_tool_stops_the_turn(self):
-        worker = self.worker("gemini")
+        worker = await self.gemini()
         entered = asyncio.Event()
+        canceled = asyncio.Event()
 
         async def wait_for_cancel(*args):
             entered.set()
-            await asyncio.Future()
-
-        async def model(_model, llm_request, stream=False):
-            part = types.Part.from_function_call(name="fetch_url", args={"url": URL})
-            yield LlmResponse(content=types.Content(role="model", parts=[part]))
+            try:
+                await asyncio.Future()
+            finally:
+                canceled.set()
 
         self.fetch.side_effect = wait_for_cancel
-        with patch.object(Gemini, "generate_content_async", model):
-            task = asyncio.create_task(
-                worker.turn({"id": "test", "required": True, "messages": []})
-            )
-            try:
-                await asyncio.wait_for(entered.wait(), 5)
-            finally:
-                task.cancel()
-                with self.assertRaises(asyncio.CancelledError):
-                    await task
+        task = asyncio.create_task(
+            worker.turn({"id": "test", "required": True, "messages": []})
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(canceled.is_set())
         self.client.call.assert_any_await("finish", batch="test", status="canceled")
         self.assertFalse(
             any(c.args == ("send",) for c in self.client.call.await_args_list)

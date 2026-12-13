@@ -17,6 +17,7 @@ compact_tokens = 258000
 name = "哈基米"
 aliases = ["Gemini", "双子", "谷歌娘"]
 model = "gemini-4-hydrogen"
+effort = "low"
 sampling_mode = "adaptive"
 freq = 0.4
 daily_handoff = true

@@ -91,11 +91,10 @@ class ForwardSupport(IsolatedAsyncioTestCase):
         w.client.call.side_effect = lambda action, **p: (
             True if action == "begin" else None
         )
-        w.backend = AsyncMock()
+        w.backend = AsyncMock(spec=["ask"])
         w.backend.ask = AsyncMock(
             return_value='{"text":null,"sticker":"平静","reply":null}'
         )
-        del w.backend.snapshot
         w.active = None
         w.reminder = None
         w.visible = False

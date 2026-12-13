@@ -4,13 +4,15 @@ import contextlib
 import json
 import logging
 import os
-import secrets
 import sys
 from pathlib import Path
+
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox, TextInput
 from openai_codex.generated.v2_all import ReasoningEffort, ThreadInjectItemsResponse
+
+from ..mcp import ToolBridge
+from ..tools import current
 from .auth_client import TokenClient
-from ..tools import REGISTRY, current
 
 LOG = logging.getLogger(__name__)
 
@@ -19,8 +21,7 @@ class Backend:
     def __init__(self, app):
         self.app = app
         self.thread = None
-        self.env = None
-        self.tools = [k for k in app.agent.tools if k in REGISTRY and k != "terminal"]
+        self.bridge = ToolBridge(app.state.root, set(app.agent.tools) - {"terminal"})
         self.compacting = None
         opts = (
             'forced_login_method="chatgpt"',
@@ -34,7 +35,7 @@ class Backend:
             f'projects.{json.dumps(str(app.work))}.trust_level="trusted"',
             "project_root_markers=[]",
             f"mcp_servers.group_tools.command={json.dumps(sys.executable)}",
-            f"mcp_servers.group_tools.args={json.dumps(['-m', 'group_chat.mcp', str(app.state.root), *self.tools])}",
+            f"mcp_servers.group_tools.args={json.dumps(self.bridge.args)}",
             'mcp_servers.group_tools.default_tools_approval_mode="approve"',
             "mcp_servers.group_tools.tool_timeout_sec=640",
         )
@@ -49,11 +50,7 @@ class Backend:
     async def start(self):
         root = self.app.state.root
         (root / "codex").mkdir(exist_ok=True)
-        self.token = secrets.token_hex(32)
-        (root / "tools.token").write_text(self.token)
-        sock = root / "tools.sock"
-        sock.unlink(missing_ok=True)
-        self.server = await asyncio.start_unix_server(self.tool, sock)
+        await self.bridge.start()
         tokens = TokenClient(
             Path(os.environ.get("CODEX_AUTH_SOCKET", "/run/codex-auth/auth.sock"))
         )
@@ -63,6 +60,7 @@ class Backend:
             {"type": "chatgptAuthTokens", **await asyncio.to_thread(tokens.fetch)}
         )
         from openai_codex.generated.v2_all import SkillsExtraRootsSetResponse
+
         from ..config import ASSETS
 
         await self.codex._client.request(
@@ -98,47 +96,8 @@ class Backend:
         ):
             self.compacting.set_result(p.turn.status.value == "completed")
 
-    async def tool(self, reader, writer):
-        try:
-            token, name, args = json.loads(await reader.readline())
-            if (
-                not secrets.compare_digest(token, self.token)
-                or self.env is None
-                or name not in self.tools
-            ):
-                raise ValueError("工具当前不可用")
-            lease = current.set(self.env)
-            try:
-                result = await REGISTRY[name](**args)
-            finally:
-                current.reset(lease)
-            extra = result.pop("preview", None)
-            content = [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
-            if extra:
-                content.append(extra)
-            response = {"content": content}
-        except Exception as err:
-            response = {
-                "isError": True,
-                "content": [
-                    {
-                        "type": "text",
-                        "text": str(err)
-                        if isinstance(err, ValueError)
-                        else type(err).__name__,
-                    }
-                ],
-            }
-        try:
-            writer.write((json.dumps(response) + "\n").encode())
-            await writer.drain()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
     async def close(self):
-        self.server.close()
-        await self.server.wait_closed()
+        await self.bridge.close()
         await self.codex.__aexit__(None, None, None)
 
     async def get_thread(self):
@@ -164,7 +123,7 @@ class Backend:
         from openai_codex import ImageInput
 
         thread = await self.get_thread()
-        self.env = None if maintenance else current.get()
+        self.bridge.env = None if maintenance else current.get()
         inputs = [TextInput(text)] + [
             ImageInput("data:" + i["mimeType"] + ";base64," + i["data"]) for i in images
         ]
@@ -194,7 +153,7 @@ class Backend:
                     elif (
                         item.type == "imageGeneration"
                         and item.status == "completed"
-                        and self.env
+                        and self.bridge.env
                     ):
                         from image_assets import save_image
 
@@ -214,7 +173,7 @@ class Backend:
                     await turn.interrupt()
             raise
         finally:
-            self.env = None
+            await self.bridge.revoke()
 
     async def snapshot(self, text):
         thread = await self.get_thread()
