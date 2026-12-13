@@ -217,7 +217,7 @@ def archive(group, out, codex, work, gemini):
                 line = f.readline(8 * 1024 * 1024)
             try:
                 meta = json.loads(line).get("payload", {})
-            except ValueError, AttributeError:
+            except (ValueError, AttributeError):
                 continue
             if meta.get("cwd") == str(cwd) or meta.get("id") in roots:
                 paths.add(p)
@@ -249,7 +249,7 @@ def archive(group, out, codex, work, gemini):
         try:
             framed = prefix.split("## 请求定位", 1)[1].split("json\n", 1)[1]
             metadata, _ = json.JSONDecoder().raw_decode(framed)
-        except IndexError, ValueError:
+        except (IndexError, ValueError):
             metadata = {}
         if metadata.get("thread") in roots:
             shutil.copy2(transcript, out / "gpt/latest-transcript.md")

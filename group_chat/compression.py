@@ -105,7 +105,7 @@ def fit_frames(
             )
             validate_output(data, output_format, frames, durations, loop, default_image)
             return data, output_format
-        except OSError, ValueError:
+        except (OSError, ValueError):
             return None
 
     lossless = [

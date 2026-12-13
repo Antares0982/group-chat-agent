@@ -505,7 +505,7 @@ class Router:
                 else:
                     try:
                         member = await self.member(target)
-                    except ValueError, RuntimeError, ConnectionError:
+                    except (ValueError, RuntimeError, ConnectionError):
                         member = {}
                     val = {
                         "mention": {

@@ -71,7 +71,7 @@ class Media:
                         raise ValueError("Moderation response too large")
                 try:
                     result = json.loads(raw)
-                except ValueError, RecursionError:
+                except (ValueError, RecursionError):
                     raise ValueError("Invalid moderation result") from None
         categories = result.get("categories") if isinstance(result, dict) else None
         if (

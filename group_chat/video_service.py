@@ -94,7 +94,7 @@ async def serve(reader, writer):
             if response is not None:
                 writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
                 await writer.drain()
-    except ValueError, AttributeError, TypeError, ConnectionError:
+    except (ValueError, AttributeError, TypeError, ConnectionError):
         pass
     finally:
         server.close()

@@ -14,3 +14,5 @@ group_chat = ["faces.json","assets/personas/*.txt","assets/stickers/*/*","assets
 [project.scripts]
 group-chat-gateway = "group_chat.gateway:main"
 group-chat-worker = "group_chat.worker:main"
+[tool.ruff]
+target-version = "py313"

@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import json
 import tempfile
@@ -81,3 +82,23 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             calls[-1]["params"]["arguments"], {"video_id": "vid_1234", "at": "00:30"}
         )
+
+    def test_video_service_modules_parse_under_python_313(self):
+        root = Path(__file__).resolve().parents[1] / "group_chat"
+        pending = ["__init__.py", "video_service.py"]
+        seen = set()
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            path = root / name
+            tree = ast.parse(
+                path.read_text(encoding="utf-8"),
+                filename=str(path),
+                feature_version=(3, 13),
+            )
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                    pending.append(node.module.replace(".", "/") + ".py")
+        self.assertIn("bilibili.py", seen)

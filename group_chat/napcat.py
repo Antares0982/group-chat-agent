@@ -140,7 +140,7 @@ class OneBot:
                     data = base64.b64decode(encoded, validate=True)
                 else:
                     data = await self._download_image_url(result.get("url", ""))
-            except RuntimeError, ValueError, aiohttp.ClientError, TimeoutError:
+            except (RuntimeError, ValueError, aiohttp.ClientError, TimeoutError):
                 if not fallback_url:
                     raise
         if data is None:
@@ -192,7 +192,7 @@ class OneBot:
                                     future.set_result(event)
                             else:
                                 receive(event)
-                except aiohttp.ClientError, OSError, TimeoutError:
+                except (aiohttp.ClientError, OSError, TimeoutError):
                     LOG.warning("NapCat connection lost")
                 finally:
                     self.connected.clear()
