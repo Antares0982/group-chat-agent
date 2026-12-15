@@ -59,15 +59,6 @@ class Backend:
         await self.codex._client.account_login_start(
             {"type": "chatgptAuthTokens", **await asyncio.to_thread(tokens.fetch)}
         )
-        from openai_codex.generated.v2_all import SkillsExtraRootsSetResponse
-
-        from ..config import ASSETS
-
-        await self.codex._client.request(
-            "skills/extraRoots/set",
-            {"extraRoots": [str(ASSETS / "skills")]},
-            response_model=SkillsExtraRootsSetResponse,
-        )
         router = self.codex._client._sync._router
         original = router.route_notification
         loop = asyncio.get_running_loop()

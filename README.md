@@ -33,6 +33,14 @@ completed messages and replies for isolated, tool-free summaries. Both
 `/compact` and the configured context limit start a fresh session with a summary.
 Only configured tools are served over MCP, including the offline terminal.
 
+If agy reports exhausted generation attempts or finishes with an empty response,
+Gemini skips JSON correction and requests one tool-free handoff using completed
+turns. The failed batch stays failed so tool calls cannot be replayed. The
+next batch starts a new conversation with the handoff summary. If that request
+also fails or yields an invalid summary, the new conversation starts without
+a handoff. Saved daily memories and workspace files survive either outcome.
+Ordinary malformed replies still go through JSON correction.
+
 ### Group behavior
 
 The QQ gateway sends one message at a time and waits one second after its receipt before sending the next. Text and ordinary images carry the configured sender name. Stickers keep their author and reply attribution in the gateway ledger.
@@ -51,6 +59,16 @@ For a local handoff, send `SIGUSR1` to the worker's main process (for example, `
 
 Use `/help <name>` with an account mention or reply to the worker to see its commands. Configure sticker packs independently in `group_chat/assets/stickers/<code>/sticker_config.json`; a JSON null maps a mood to no attachment.
 
-## Migration
+## Maintenance
 
-On the source host, run `migration/archive.py GROUP NEW_ARCHIVE` while the legacy services are quiescent. The archive keeps the group-specific SQLite rows, native provider histories, available rollout files, workspaces and a SHA-256 manifest. Paths containing private histories or credentials should never be added to a Git worktree. Run `migration/restore.py ARCHIVE NEW_STAGE` using the installed package's Python and the deployment's `GROUP_CHAT_CONFIG`. Verify the stage before installing the state directories and assigning their service users. Preserve the original directories until rollback is no longer required.
+Run `python3 compress_stickers.py [file-or-directory ...]` to compress images
+in place. With no paths it processes all sticker packs. Multiple images use up
+to four worker processes by default. Use `-j 1` for serial processing or
+`-j N` to choose the worker limit. Converted filenames and pack configurations
+are updated in input order.
+
+To copy the latest completed batch and final JSON reply from Pi, run
+`python3 .agents/skills/export-pi-transcript/scripts/export_transcript.py --agent gemini`.
+The [export-pi-transcript skill](.agents/skills/export-pi-transcript/SKILL.md)
+also supports `gpt` (default) and `deepseek`. Keep the private Markdown file
+outside Git. It omits failed turns, full model context and token usage.

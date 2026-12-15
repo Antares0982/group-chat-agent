@@ -10,6 +10,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta
 
+from .backends import GenerationFailed
 from .client import Client
 from .config import ASSETS, Config, state_dir
 from .media import image_preview
@@ -20,6 +21,10 @@ from .store import encode
 from .tools import Tools, current
 
 LOG = logging.getLogger(__name__)
+
+
+class InvalidMaintenanceReply(ValueError):
+    """A maintenance request finished without a usable result."""
 
 
 class State:
@@ -184,7 +189,17 @@ class Worker:
                         text += "\n附图 " + str(len(imgs)) + "：" + mid
             for attempt in range(3):
                 generation = self.state.get("compact_generation", 0)
-                raw = await self.backend.ask(text, imgs)
+                try:
+                    raw = await self.backend.ask(text, imgs)
+                except GenerationFailed:
+                    # Tools may have taken effect. Never replay this batch.
+                    LOG.warning(
+                        "generation failed agent=%s batch=%s attempting handoff",
+                        self.agent.code,
+                        batch["id"],
+                    )
+                    await self.rotate(recovery=True)
+                    return
                 if attempt == 0 and generation == self.state.get(
                     "compact_generation", 0
                 ):
@@ -213,9 +228,12 @@ class Worker:
             if hasattr(self.backend, "record"):
                 self.backend.record(batch["messages"], raw)
             self.state.put("turn_count", self.state.get("turn_count", 0) + 1)
-            (self.state.root / "latest-transcript.md").write_text(
+            transcript = self.state.root / "latest-transcript.md"
+            temporary = transcript.with_suffix(".tmp")
+            temporary.write_text(
                 "# 最近群聊轮次\n\n" + encode(batch["messages"]) + "\n\n" + raw + "\n"
             )
+            temporary.replace(transcript)
         except asyncio.CancelledError:
             status = "canceled"
             raise
@@ -229,18 +247,18 @@ class Worker:
             with contextlib.suppress(ConnectionError, ValueError):
                 await self.client.call("finish", batch=batch["id"], status=status)
 
-    async def structured(self, instruction, validate):
+    async def structured(self, instruction, validate, *, attempts=3):
         text = instruction
-        for attempt in range(3):
+        for attempt in range(attempts):
             raw = await self.backend.ask(text, maintenance=True)
             try:
                 return validate(json.loads(raw))
             except (TypeError, KeyError, ValueError, AttributeError) as err:
-                if attempt == 2:
-                    raise
+                if attempt + 1 == attempts:
+                    raise InvalidMaintenanceReply from err
                 text = instruction + "\n上次结果：" + raw + "\n纠正：" + str(err)
 
-    async def rotate(self):
+    async def rotate(self, *, recovery=False):
         if not self.state.get("session"):
             LOG.info("handoff skipped agent=%s reason=no_session", self.agent.code)
             return
@@ -251,7 +269,17 @@ class Worker:
                 raise ValueError("需要1至2000字摘要")
             return s
 
-        summary = await self.structured(HANDOFF, check)
+        try:
+            summary = await self.structured(
+                HANDOFF, check, attempts=1 if recovery else 3
+            )
+        except GenerationFailed:
+            # This request was itself a handoff. Do not recurse into recovery.
+            summary = ""
+        except (InvalidMaintenanceReply, ConnectionError, TimeoutError):
+            if not recovery:
+                raise
+            summary = ""
         with self.state.db:
             for k, v in (
                 ("handoff", summary),
@@ -264,7 +292,12 @@ class Worker:
                 )
             self.state.db.execute("DELETE FROM settings WHERE key='snapshot'")
             self.state.db.execute("DELETE FROM seen")
-        LOG.info("handoff completed agent=%s", self.agent.code)
+        if summary:
+            LOG.info("handoff completed agent=%s", self.agent.code)
+        else:
+            LOG.warning(
+                "handoff failed agent=%s starting blank session", self.agent.code
+            )
 
     async def daily(self, day):
         entries = self.entries()
@@ -294,17 +327,22 @@ class Worker:
             end = datetime.combine(
                 datetime.fromisoformat(day).date(), self.cfg.summary_time
             )
-            rows = await self.structured(
-                DAILY
-                + encode(
-                    {
-                        "周期": [str(end - timedelta(days=1)), str(end)],
-                        "条目": dict(enumerate(entries, 1)),
-                        "每条字数上限": self.cfg.max_chars,
-                    }
-                ),
-                check,
+            instruction = DAILY + encode(
+                {
+                    "周期": [str(end - timedelta(days=1)), str(end)],
+                    "条目": dict(enumerate(entries, 1)),
+                    "每条字数上限": self.cfg.max_chars,
+                }
             )
+            try:
+                rows = await self.structured(instruction, check)
+            except GenerationFailed:
+                LOG.warning(
+                    "daily generation failed agent=%s attempting handoff",
+                    self.agent.code,
+                )
+                await self.rotate(recovery=True)
+                return
             with self.state.db:
                 self.state.db.execute("DELETE FROM memory")
                 self.state.db.executemany(
@@ -339,16 +377,24 @@ class Worker:
             result = f"{self.agent.name} · {self.state.get('model', self.agent.model)} · {'忙碌' if self.task else '空闲'} · 上下文 {self.state.get('tokens', 0)} tokens · {self.state.get('turn_count', 0)} 批"
         elif first == "/stop":
             result = "已停止。"
-        elif first == "/new" and not arg:
-            await self.rotate()
-            result = "交接完成，下轮开始新会话。"
-        elif first == "/compact" and not arg:
-            result = (
-                "压缩完成。"
-                if self.state.get("session") and await self.backend.compact()
-                else "没有可压缩的历史。"
-            )
-            self.state.invalidate()
+        elif first in ("/new", "/compact") and not arg:
+            had_session = self.state.get("session")
+            if first == "/new":
+                await self.rotate()
+                result = "交接完成，下轮开始新会话。"
+            else:
+                result = (
+                    "压缩完成。"
+                    if had_session and await self.backend.compact()
+                    else "没有可压缩的历史。"
+                )
+                self.state.invalidate()
+            if (
+                had_session
+                and not self.state.get("session")
+                and not self.state.get("handoff")
+            ):
+                result = "交接失败，下轮开始空白会话，已保存的群记忆仍会保留。"
         elif first == "/model":
             options = (
                 await self.backend.models()

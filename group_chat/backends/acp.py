@@ -9,8 +9,23 @@ import signal
 import sys
 
 from ..config import state_dir
+from . import GenerationFailed
 
 LOG = logging.getLogger(__name__)
+
+
+def generation_failed(message):
+    # agy 1.5.21 can present a terminal executor error as assistant text.
+    text = message.casefold()
+    return any(
+        marker in text
+        for marker in (
+            "agent execution terminated due to error",
+            "unspecified provider stop reason",
+            "response stopped due to an unspecified provider reason",
+            "output retries exhausted",
+        )
+    )
 
 
 class ACPError(Exception):
@@ -153,8 +168,18 @@ class ACP:
                     if msg.get("id") != self.seq:
                         raise ConnectionError("Unexpected ACP response")
                     if "error" in msg:
-                        raise ACPError(method, msg["error"]["code"])
+                        error = msg["error"]
+                        if (
+                            method == "session/prompt"
+                            and error["code"] not in (-32000, -32002)
+                            and generation_failed(error.get("message", ""))
+                        ):
+                            raise GenerationFailed("agy generation failed")
+                        raise ACPError(method, error["code"])
                     return msg["result"]
+        except GenerationFailed:
+            # The request already finished. Keep ACP available for the handoff.
+            raise
         except ACPError as err:
             LOG.warning("%s", err)
             raise

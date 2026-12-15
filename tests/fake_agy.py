@@ -32,6 +32,7 @@ config = [
     option("model", ["alternate", "test"]),
     option("thought_level", ["high", "low"]),
 ]
+chat_count = 0
 for line in sys.stdin:
     req = json.loads(line)
     with (root / "events").open("a") as log:
@@ -59,10 +60,10 @@ for line in sys.stdin:
                 error={"code": -32603 if method == "session/resume" else -32002},
             )
             continue
-        result = {
-            "sessionId": sid or ("main" if params["mcpServers"] else "maintenance"),
-            "configOptions": config,
-        }
+        if not sid and params["mcpServers"]:
+            chat_count += 1
+            sid = "main" if chat_count == 1 else f"main-{chat_count}"
+        result = {"sessionId": sid or "maintenance", "configOptions": config}
     elif method == "session/set_config_option":
         for entry in config:
             if entry["id"] == params["configId"]:
@@ -120,7 +121,14 @@ for line in sys.stdin:
             "agent_message_chunk", "other", content={"type": "text", "text": "ignore"}
         )
         update("usage_update", sid, used=88)
-        if sid == "maintenance":
+        responses = root / "responses.json"
+        if responses.exists() and (queue := json.loads(responses.read_text())):
+            answer = queue.pop(0)
+            responses.write_text(json.dumps(queue))
+            if isinstance(answer, dict):
+                send(id=req["id"], error=answer)
+                continue
+        elif sid == "maintenance":
             answer = (
                 '{"valid":[],"new":["记忆"]}'
                 if "本周期" in text

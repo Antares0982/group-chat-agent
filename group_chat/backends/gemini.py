@@ -5,7 +5,8 @@ import sys
 
 from ..mcp import ToolBridge
 from ..tools import current
-from .acp import ACP, ACPError
+from . import GenerationFailed
+from .acp import ACP, ACPError, generation_failed
 
 LOG = logging.getLogger(__name__)
 CHAT = """
@@ -218,12 +219,15 @@ class Backend:
             },
             update,
         )
-        if result.get("stopReason") != "end_turn" or not chunks:
+        if result.get("stopReason") != "end_turn":
             raise RuntimeError("agy did not finish a reply")
         answer = "".join(chunks).strip()
         # Some CLI models wrap the single JSON object in a Markdown block.
         if answer.startswith(("```json\n", "```\n")) and answer.endswith("\n```"):
-            return answer.split("\n", 1)[1][:-4].strip()
+            answer = answer.split("\n", 1)[1][:-4].strip()
+        # A valid reply can itself discuss the provider error.
+        if not answer or (not answer.startswith("{") and generation_failed(answer)):
+            raise GenerationFailed("agy generation failed")
         return answer
 
     async def compact(self):
