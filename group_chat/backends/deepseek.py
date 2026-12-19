@@ -10,10 +10,11 @@ from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.usage import UsageLimits
 
 from ..config import credential
-from ..tools import REGISTRY, current, tool_failure
+from ..tools import REGISTRY, current, pop_previews, tool_failure
 from ..transcript import active, image_info, recording
 
 LOG = logging.getLogger(__name__)
+IMAGE_TOOLS = {"view_image", "video_ingest", "video_digest", "video_frames"}
 
 
 def visible_parts(message):
@@ -99,15 +100,19 @@ def with_preview(tool):
     @wraps(tool)
     async def call(*args, **kwargs):
         result = await tool(*args, **kwargs)
-        preview = result.pop("preview", None)
-        if preview is None:
+        images = pop_previews(result)
+        if not images:
             return result
-        data = base64.b64decode(preview["data"])
         from pydantic_ai import ToolReturn
 
         return ToolReturn(
             return_value=result,
-            content=[BinaryContent(data=data, media_type=preview["mimeType"])],
+            content=[
+                BinaryContent(
+                    data=base64.b64decode(image["data"]), media_type=image["mimeType"]
+                )
+                for image in images
+            ],
         )
 
     return call
@@ -135,11 +140,7 @@ class Backend:
                 )
             ],
             tools=[
-                (
-                    with_preview(REGISTRY[k])
-                    if k in {"view_image", "video_digest", "video_frames"}
-                    else REGISTRY[k]
-                )
+                with_preview(REGISTRY[k]) if k in IMAGE_TOOLS else REGISTRY[k]
                 for k in app.agent.tools
                 if k in REGISTRY
             ],

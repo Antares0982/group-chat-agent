@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import create_model
 
-from .tools import REGISTRY, current, tool_failure
+from .tools import REGISTRY, current, pop_previews, tool_failure
 from .transcript import recording
 
 
@@ -82,10 +82,9 @@ class ToolBridge:
             raise ValueError(message) from err
         finally:
             current.reset(lease)
-        extra = result.pop("preview", None)
+        images = pop_previews(result)
         content = [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
-        if extra:
-            content.append(extra)
+        content.extend(images)
         return {"content": content}
 
     async def handle(self, reader, writer):

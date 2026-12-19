@@ -56,6 +56,7 @@ class Tools:
         )
         self.generations = set()
         self.deliveries = set()
+        self.shown_videos = set()
         self.transcript = None
 
     async def media(self, mid):
@@ -125,8 +126,13 @@ async def view_forward(forward_id: str) -> dict:
     return await e.client.call("forward", batch=e.batch, id=forward_id)
 
 
+def pop_previews(result):
+    preview = result.pop("preview", None)
+    return [preview] if preview else result.pop("previews", [])
+
+
 async def video_call(name, **arguments):
-    ctx(name)
+    turn = ctx(name)
     async with asyncio.timeout(600):
         reader, writer = await asyncio.open_unix_connection(
             VIDEO_SOCKET, limit=32 * 1024**2
@@ -162,14 +168,24 @@ async def video_call(name, **arguments):
         return {"error": reply["error"]["message"]}
     parts = reply["result"]["content"]
     result = json.loads(next(p["text"] for p in parts if p["type"] == "text"))
-    preview = next((p for p in parts if p["type"] == "image"), None)
-    if preview:
-        result["preview"] = preview
+    images = [p for p in parts if p["type"] == "image"]
+    if images and name == "video_ingest":
+        video_id = result["video_id"]
+        if video_id in turn.shown_videos:
+            result["next_step"] = (
+                "The sheets for this video were already shown this turn."
+            )
+            return result
+        turn.shown_videos.add(video_id)
+    if len(images) == 1:
+        result["preview"] = images[0]
+    elif images:
+        result["previews"] = images
     return result
 
 
 async def video_ingest(source: str = "", job_id: str = "") -> dict:
-    """Index a Bilibili BV ID, video URL or b23.tv link. Poll with the returned job_id until ready."""
+    """Index a Bilibili BV ID or URL (including b23.tv). Poll job_id until ready for chronological frame sheets and timestamped speech or subtitles."""
     return await video_call(
         "video_ingest",
         **{k: v for k, v in {"source": source, "job_id": job_id}.items() if v},
@@ -186,9 +202,14 @@ async def video_digest(video_id: str) -> dict:
     return await video_call("video_digest", video_id=video_id)
 
 
-async def video_frames(video_id: str, at: str) -> dict:
-    """Inspect a frame at one timestamp in an indexed Bilibili video (seconds or HH:MM:SS)."""
-    return await video_call("video_frames", video_id=video_id, at=at)
+async def video_frames(
+    video_id: str, at: str = "", start: str = "", end: str = "", fps: int = 3
+) -> dict:
+    """Inspect one full frame at 'at', or get sheets from start (inclusive) to end (exclusive) at 1–8 fps, up to 120 frames. Use seconds or HH:MM:SS."""
+    args = {k: v for k, v in {"at": at, "start": start, "end": end}.items() if v}
+    if start or end:
+        args["fps"] = fps
+    return await video_call("video_frames", video_id=video_id, **args)
 
 
 async def list_images() -> dict:
