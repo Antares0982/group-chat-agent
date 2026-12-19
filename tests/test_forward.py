@@ -86,6 +86,7 @@ class ForwardSupport(IsolatedAsyncioTestCase):
         w.state = State(self.root)
         self.addCleanup(w.state.db.close)
         w.group_prompt = ""
+        w.system = "test"
         w.stickers = {"平静": None}
         w.client = AsyncMock()
         w.client.call.side_effect = lambda action, **p: (

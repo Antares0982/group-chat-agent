@@ -3,8 +3,9 @@ import json
 import logging
 import sys
 
-from ..mcp import ToolBridge
+from ..mcp import ToolBridge, definitions
 from ..tools import current
+from ..transcript import active, recording
 from . import GenerationFailed
 from .acp import ACP, ACPError, generation_failed
 
@@ -195,9 +196,18 @@ class Backend:
     async def prompt(self, sid, text, images, *, maintenance):
         chunks = []
         message_id = None
+        message = None
+        trace = None if maintenance else active()
+        if trace and not trace.session:
+            trace.session = sid
+            with recording():
+                trace.data["system"] = self.app.system + CHAT
+                trace.data["tools"] = definitions(self.bridge.names)
+                trace.resume_gemini(sid, self.state.db)
+        tools = {}
 
         def update(event):
-            nonlocal message_id
+            nonlocal message_id, message
             kind = event["sessionUpdate"]
             if kind == "agent_message_chunk":
                 part = event["content"]
@@ -206,10 +216,39 @@ class Backend:
                         message_id = event.get("messageId")
                         chunks.clear()
                     chunks.append(part["text"])
+                    if trace:
+                        if len(chunks) == 1:
+                            trace.event("assistant", "")
+                            message = trace.events[-1]
+                        message["value"] += part["text"]
             elif kind == "tool_call":
                 chunks.clear()
             elif kind == "usage_update" and not maintenance:
                 self.state.put("tokens", event["used"])
+                if trace:
+                    trace.event(
+                        "usage", {k: event[k] for k in ("used", "size") if k in event}
+                    )
+            if trace and kind in ("tool_call", "tool_call_update"):
+                with recording():
+                    key = event["toolCallId"]
+                    if key not in tools:
+                        name = event.get("name") or event.get("title") or "unknown"
+                        tools[key] = trace.tool(
+                            name.removeprefix("mcp_group_tools_"),
+                            event.get("rawInput"),
+                            call_id=key,
+                        )
+                    tool = tools[key]
+                    if not tool["bridge"]:
+                        for field, label in (
+                            ("rawInput", "arguments"),
+                            ("status", "status"),
+                            ("rawOutput", "result"),
+                            ("content", "content"),
+                        ):
+                            if field in event:
+                                tool[label] = event[field]
 
         result = await self.request(
             "session/prompt",
@@ -219,6 +258,10 @@ class Backend:
             },
             update,
         )
+        if trace:
+            trace.event("stop", result.get("stopReason"))
+            if result.get("usage"):
+                trace.event("usage", result["usage"])
         if result.get("stopReason") != "end_turn":
             raise RuntimeError("agy did not finish a reply")
         answer = "".join(chunks).strip()
@@ -226,7 +269,9 @@ class Backend:
         if answer.startswith(("```json\n", "```\n")) and answer.endswith("\n```"):
             answer = answer.split("\n", 1)[1][:-4].strip()
         # A valid reply can itself discuss the provider error.
-        if not answer or (not answer.startswith("{") and generation_failed(answer)):
+        if not answer:
+            raise GenerationFailed("agy returned an empty response")
+        if not answer.startswith("{") and generation_failed(answer):
             raise GenerationFailed("agy generation failed")
         return answer
 

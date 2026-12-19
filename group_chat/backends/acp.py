@@ -174,7 +174,9 @@ class ACP:
                             and error["code"] not in (-32000, -32002)
                             and generation_failed(error.get("message", ""))
                         ):
-                            raise GenerationFailed("agy generation failed")
+                            raise GenerationFailed(
+                                f"agy generation failed (ACP {error['code']}, provider retries exhausted or stopped)"
+                            )
                         raise ACPError(method, error["code"])
                     return msg["result"]
         except GenerationFailed:

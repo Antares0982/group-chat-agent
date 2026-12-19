@@ -6,11 +6,13 @@ import inspect
 import json
 import secrets
 import sys
+from functools import cache
 from pathlib import Path
 
 from pydantic import create_model
 
 from .tools import REGISTRY, current, tool_failure
+from .transcript import recording
 
 
 class ToolBridge:
@@ -57,12 +59,27 @@ class ToolBridge:
         ):
             raise ValueError("工具当前不可用")
         lease = current.set(env)
+        tool = None
+        if env.transcript:
+            with recording():
+                tool = env.transcript.tool(name, args, bridge=True)
         try:
             result = await REGISTRY[name](**args)
-        except ValueError:
+            if tool:
+                tool.update(status="completed", result=dict(result))
+        except asyncio.CancelledError:
+            if tool:
+                tool["status"] = "canceled"
             raise
         except Exception as err:
-            raise ValueError(tool_failure(name, err)) from err
+            message = (
+                str(err) if isinstance(err, ValueError) else tool_failure(name, err)
+            )
+            if tool:
+                tool.update(status="failed", error=message)
+            if isinstance(err, ValueError):
+                raise
+            raise ValueError(message) from err
         finally:
             current.reset(lease)
         extra = result.pop("preview", None)
@@ -94,12 +111,24 @@ class ToolBridge:
                 await writer.wait_closed()
 
 
+@cache
 def schema(f):
     fields = {
         n: (p.annotation, ... if p.default is inspect.Parameter.empty else p.default)
         for n, p in inspect.signature(f).parameters.items()
     }
     return create_model(f.__name__ + "Args", **fields).model_json_schema()
+
+
+def definitions(names):
+    return [
+        {
+            "name": n,
+            "description": REGISTRY[n].__doc__,
+            "inputSchema": schema(REGISTRY[n]),
+        }
+        for n in names
+    ]
 
 
 async def call(path, name, args):
@@ -137,16 +166,7 @@ def main():
                     "serverInfo": {"name": "group-tools", "version": "1"},
                 }
             elif method == "tools/list":
-                result = {
-                    "tools": [
-                        {
-                            "name": n,
-                            "description": REGISTRY[n].__doc__,
-                            "inputSchema": schema(REGISTRY[n]),
-                        }
-                        for n in names
-                    ]
-                }
+                result = {"tools": definitions(names)}
             elif method == "tools/call" and params["name"] in names:
                 result = asyncio.run(
                     call(path, params["name"], params.get("arguments", {}))

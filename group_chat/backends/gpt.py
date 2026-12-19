@@ -10,11 +10,83 @@ from pathlib import Path
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox, TextInput
 from openai_codex.generated.v2_all import ReasoningEffort, ThreadInjectItemsResponse
 
-from ..mcp import ToolBridge
+from ..mcp import ToolBridge, definitions
 from ..tools import current
+from ..transcript import active, image_info, recording
 from .auth_client import TokenClient
 
 LOG = logging.getLogger(__name__)
+
+
+def visible_item(item):
+    """Select visible Codex items. Never dump arbitrary notification payloads."""
+    if item.type == "agentMessage":
+        kind = (
+            "commentary"
+            if item.phase and item.phase.value == "commentary"
+            else "assistant"
+        )
+        return {"kind": kind, "value": item.text}
+    if item.type == "imageGeneration":
+        value = {"status": item.status, "image": image_info(None, item.result)}
+    elif item.type in {
+        "userMessage",
+        "commandExecution",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "webSearch",
+        "contextCompaction",
+        "fileChange",
+        "imageView",
+        "plan",
+    }:
+        value = item.model_dump(mode="json", exclude_none=True, by_alias=True)
+    else:
+        return None
+    return {"kind": item.type, "value": value}
+
+
+async def capture_history(trace, thread):
+    try:
+        async with asyncio.timeout(5):
+            response = await thread.read(include_turns=True)
+        if any(
+            getattr(t.items_view, "value", t.items_view) != "full"
+            for t in response.thread.turns
+        ):
+            trace.data["notes"].append("Codex 仅提供了部分历史轮次的摘要。")
+        for turn in response.thread.turns:
+            trace.history.append({"kind": "turn", "value": turn.id})
+            for item in turn.items:
+                if event := visible_item(item.root):
+                    trace.history.append(event)
+    except Exception as err:  # noqa: BLE001 - keep the actual model request usable
+        trace.data["notes"].append(f"Codex 历史读取不完整（{type(err).__name__}）。")
+
+
+def capture_event(trace, event, partial):
+    p = event.payload
+    if event.method == "thread/tokenUsage/updated":
+        trace.event("usage", p.token_usage.model_dump(mode="json"))
+    elif event.method == "item/agentMessage/delta":
+        partial.setdefault(p.item_id, []).append(p.delta)
+    elif event.method == "item/completed":
+        item = p.item.root
+        partial.pop(item.id, None)
+        if item.type == "mcpToolCall" and item.server == "group_tools":
+            tool = trace.tool(item.tool, item.arguments, call_id=item.id)
+            if not tool["bridge"]:
+                tool["status"] = item.status.value
+                if item.result:
+                    tool["result"] = item.result.content
+                if item.error:
+                    tool["error"] = item.error.message
+        elif item.type != "userMessage" and (entry := visible_item(item)):
+            trace.events.append(entry)
+    elif event.method == "turn/completed":
+        trace.event("stop", p.turn.status.value)
+        if p.turn.error:
+            trace.event("error", p.turn.error.message)
 
 
 class Backend:
@@ -114,13 +186,25 @@ class Backend:
         from openai_codex import ImageInput
 
         thread = await self.get_thread()
+        trace = None if maintenance else active()
+        if trace and not trace.session:
+            await capture_history(trace, thread)
+            with recording():
+                trace.data["tools"] = definitions(self.bridge.names)
+                if "terminal" in self.app.agent.tools:
+                    trace.data["tools"].append(
+                        {"name": "terminal", "provider": "Codex"}
+                    )
         self.bridge.env = None if maintenance else current.get()
         inputs = [TextInput(text)] + [
             ImageInput("data:" + i["mimeType"] + ";base64," + i["data"]) for i in images
         ]
         turn = None
         out = ""
+        partial = {}
         try:
+            if trace:
+                trace.session = thread.id
             turn = await thread.turn(
                 inputs,
                 model=self.app.state.get("model", self.app.agent.model),
@@ -128,8 +212,13 @@ class Backend:
                 approval_mode=ApprovalMode.deny_all,
             )
             completed = False
+            if trace:
+                trace.event("turn", turn.id)
             async for event in turn.stream():
                 p = event.payload
+                if trace:
+                    with recording():
+                        capture_event(trace, event, partial)
                 if event.method == "item/completed":
                     item = p.item.root
                     if item.type == "agentMessage":
@@ -164,6 +253,9 @@ class Backend:
                     await turn.interrupt()
             raise
         finally:
+            if trace:
+                for fragments in partial.values():
+                    trace.event("partial", "".join(fragments))
             await self.bridge.revoke()
 
     async def snapshot(self, text):

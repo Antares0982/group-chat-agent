@@ -67,8 +67,32 @@ to four worker processes by default. Use `-j 1` for serial processing or
 `-j N` to choose the worker limit. Converted filenames and pack configurations
 are updated in input order.
 
-To copy the latest completed batch and final JSON reply from Pi, run
-`python3 .agents/skills/export-pi-transcript/scripts/export_transcript.py --agent gemini`.
-The [export-pi-transcript skill](.agents/skills/export-pi-transcript/SKILL.md)
-also supports `gpt` (default) and `deepseek`. Keep the private Markdown file
-outside Git. It omits failed turns, full model context and token usage.
+### Export LLM transcripts from Pi
+
+After deploying the updated workers, run this on the maintainer's machine.
+
+```sh
+python3 .agents/skills/export-pi-transcript/scripts/export_transcript.py
+```
+
+The script uses SSH host `pi` and non-interactive sudo as each worker user.
+It prints the start time, status and path for each export. A new private
+directory under `/tmp` contains `gpt.md`, `gemini.md` and `deepseek.md`.
+Use `--output` for a new directory, or combine `--agent gemini` with
+`--output` for a single new file. Use `--host` to select a different SSH alias.
+If any export fails, the script keeps successful files and exits nonzero.
+
+Each worker atomically replaces its private
+`/var/lib/group-chat-<agent>/latest-transcript.json` after a chat turn that
+reached the model backend. Silent replies, failures, cancellations and
+timeouts count. Summaries, handoffs and compaction leave the record untouched.
+Wait for each worker's first chat turn after upgrading. The old Markdown
+summaries cannot supply missing model interactions.
+
+The transcript includes application instructions, snapshots, visible session
+history, prompts, tool calls and results, corrections, replies, errors and
+available token counts. Codex and agy keep some context private. Older Gemini
+history may contain only completed messages and replies. Images are represented
+by metadata. Treat the output as sensitive even with credential filtering.
+Keep it outside Git and see the [export skill](.agents/skills/export-pi-transcript/SKILL.md)
+for handling instructions.

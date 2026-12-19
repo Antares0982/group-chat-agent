@@ -56,6 +56,7 @@ class Tools:
         )
         self.generations = set()
         self.deliveries = set()
+        self.transcript = None
 
     async def media(self, mid):
         raw = await self.client.call("media", batch=self.batch, id=mid)
@@ -253,6 +254,7 @@ async def send_image(path: str | None = None, resend: bool = False) -> dict:
         op=uuid.uuid4().hex,
         image=base64.b64encode(data).decode(),
     )
+    e.deliveries.add(digest)
     return {"sent": receipts}
 
 

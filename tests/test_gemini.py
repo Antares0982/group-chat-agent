@@ -73,10 +73,11 @@ class GeminiACP(IsolatedAsyncioTestCase):
             {"id": name, "messages": [{"content": [name]}], "required": True}
         )
 
+    def transcript(self):
+        return json.loads((self.root / "latest-transcript.json").read_text())
+
     async def test_provider_error_hands_off_once_without_replaying_batch(self):
         await self.turn("earlier")
-        transcript = self.root / "latest-transcript.md"
-        previous = transcript.read_bytes()
         self.worker.client.call.reset_mock()
         self.respond(EXECUTOR_ERROR)
         await self.turn("unsent")
@@ -90,7 +91,15 @@ class GeminiACP(IsolatedAsyncioTestCase):
         self.assertIsNone(self.backend.bridge.env)
         self.assertIsNone(self.state.get("session"))
         self.assertEqual(self.state.get("handoff"), "交接")
-        self.assertEqual(transcript.read_bytes(), previous)
+        trace = self.transcript()
+        self.assertEqual(trace["batch"], "unsent")
+        self.assertEqual(trace["session"], "main")
+        self.assertEqual(trace["status"], "failed")
+        self.assertIn("earlier", trace["history"][0]["value"]["text"])
+        self.assertIn(EXECUTOR_ERROR, str(trace["events"]))
+        self.assertNotIn("maintenance", str(trace["events"]))
+        self.assertNotIn("thought", str(trace["events"]))
+        self.assertNotIn("ignore", str(trace["events"]))
         self.assertEqual(
             [c.args[0] for c in self.worker.client.call.await_args_list],
             ["begin", "finish"],
@@ -99,6 +108,7 @@ class GeminiACP(IsolatedAsyncioTestCase):
             "finish", batch="unsent", status="failed"
         )
         await self.turn("later")
+        self.assertEqual(self.transcript()["history"], [])
         next_prompt = self.events("session/prompt")[-1]
         self.assertEqual(next_prompt["sessionId"], "main-2")
         self.assertIn("交接", next_prompt["prompt"][0]["text"])
@@ -186,6 +196,23 @@ class GeminiACP(IsolatedAsyncioTestCase):
             [p["sessionId"] for p in self.events("session/prompt")], ["main", "main"]
         )
         self.assertEqual(self.state.get("turn_count"), 1)
+        trace = self.transcript()
+        self.assertEqual(
+            trace["system"],
+            self.events("session/new")[0]["_meta"]["antigravity"]["systemPrompt"][
+                "append"
+            ],
+        )
+        self.assertIn("terminal", [t["name"] for t in trace["tools"]])
+        events = trace["events"]
+        self.assertEqual(
+            [e["value"]["text"] for e in events if e["kind"] == "input"],
+            [p["prompt"][0]["text"] for p in self.events("session/prompt")],
+        )
+        self.assertIn({"kind": "reply", "value": "invalid"}, events)
+        self.assertIn({"kind": "usage", "value": {"used": 88}}, events)
+        self.assertIn({"kind": "assistant", "value": "interim"}, events)
+        self.assertEqual(trace["status"], "completed")
         self.worker.client.call.assert_any_await(
             "finish", batch="discussion", status="completed"
         )
@@ -253,7 +280,9 @@ class GeminiACP(IsolatedAsyncioTestCase):
         await self.worker.turn(
             {"id": "a", "messages": [{"content": ["可见事实"]}], "required": True}
         )
+        previous = self.transcript()
         await self.worker.daily("2026-12-12")
+        self.assertEqual(self.transcript(), previous)
         self.assertIsNone(self.state.get("session"))
         self.assertEqual(self.state.get("handoff"), "交接")
         self.assertEqual(self.worker.entries(), ["记忆"])

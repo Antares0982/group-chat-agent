@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -67,17 +68,48 @@ class ToolFailure(IsolatedAsyncioTestCase):
         backend.configure = AsyncMock()
         backend.sid = "test"
 
-        async def prompt(*args, **kwargs):
+        async def prompt(method, params, update):
+            self.assertEqual(method, "session/prompt")
+            update(
+                {
+                    "sessionUpdate": "tool_call",
+                    "name": "mcp_group_tools_fetch_url",
+                    "rawInput": {"url": URL},
+                    "toolCallId": "call-1",
+                }
+            )
             reply = await call(self.state.root, "fetch_url", {"url": URL})
             self.assertTrue(reply["isError"])
             self.assertEqual(reply["content"][0]["text"], "工具服务返回 HTTP 404")
-            return ANSWER
+            update(
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "status": "failed",
+                }
+            )
+            update(
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": ANSWER},
+                }
+            )
+            return {"stopReason": "end_turn"}
 
-        backend.prompt = prompt
+        backend.request = prompt
         return worker
+
+    def transcript(self):
+        return json.loads((self.state.root / "latest-transcript.json").read_text())
 
     async def test_gemini_continues_after_fetch_error(self):
         await self.expect_reply(await self.gemini())
+        events = self.transcript()["events"]
+        (tool,) = [e["value"] for e in events if e["kind"] == "tool"]
+        self.assertEqual(tool["arguments"], {"url": URL})
+        self.assertEqual(tool["error"], "工具服务返回 HTTP 404")
+        self.assertEqual(tool["id"], "call-1")
+        self.assertNotIn("private response", str(events))
 
     async def test_deepseek_continues_after_fetch_error(self):
         async def model(messages, info):
@@ -95,7 +127,22 @@ class ToolFailure(IsolatedAsyncioTestCase):
                 deepseek, "DeepSeekChatModel", return_value=FunctionModel(model)
             ),
         ):
-            await self.expect_reply(self.worker("deepseek"))
+            worker = self.worker("deepseek")
+            await self.expect_reply(worker)
+            trace = self.transcript()
+            events = trace["events"]
+            self.assertEqual(trace["history"], [])
+            self.assertIn("fetch_url", [t["name"] for t in trace["tools"]])
+            self.assertEqual(
+                [e["value"] for e in events if e["kind"] == "request"], [1, 2]
+            )
+            self.assertEqual(sum(e["kind"] == "usage" for e in events), 2)
+            (result,) = [e["value"] for e in events if e["kind"] == "tool-return"]
+            self.assertEqual(result["result"], "工具服务返回 HTTP 404")
+            self.assertNotIn("private response", str(trace))
+            self.assertNotIn("test-only", str(trace))
+            await worker.turn({"id": "next", "required": True, "messages": []})
+            self.assertIn(ANSWER, str(self.transcript()["history"]))
 
     async def test_cancel_during_gemini_tool_stops_the_turn(self):
         worker = await self.gemini()
@@ -120,6 +167,8 @@ class ToolFailure(IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertTrue(canceled.is_set())
+        self.assertEqual(self.transcript()["status"], "canceled")
+        self.assertEqual(self.transcript()["events"][-1]["value"]["status"], "canceled")
         self.client.call.assert_any_await("finish", batch="test", status="canceled")
         self.assertFalse(
             any(c.args == ("send",) for c in self.client.call.await_args_list)

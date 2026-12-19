@@ -10,9 +10,85 @@ from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.usage import UsageLimits
 
 from ..config import credential
-from ..tools import REGISTRY, tool_failure
+from ..tools import REGISTRY, current, tool_failure
+from ..transcript import active, image_info, recording
 
 LOG = logging.getLogger(__name__)
+
+
+def visible_parts(message):
+    for part in message.parts:
+        kind = part.part_kind
+        if kind in ("text", "user-prompt", "system-prompt"):
+            value = part.content
+            if isinstance(value, (list, tuple)):
+                value = [
+                    image_info(p.media_type, p.data)
+                    if isinstance(p, BinaryContent)
+                    else p
+                    for p in value
+                    if isinstance(p, (str, BinaryContent))
+                ]
+            if kind == "text":
+                kind = "assistant"
+        elif kind in ("tool-call", "tool-return", "retry-prompt"):
+            value = {"name": part.tool_name, "id": part.tool_call_id}
+            if kind == "tool-call":
+                value["arguments"] = part.args
+            else:
+                value["result"] = part.content
+                if kind == "tool-return":
+                    value["status"] = part.outcome
+        else:
+            continue
+        yield {"kind": kind, "value": value}
+
+
+async def before_request(ctx, request_context):
+    trace = active()
+    if trace:
+        with recording():
+            messages = request_context.messages
+            if not trace.session:
+                trace.session = current.get().state.get("session")
+                trace.data["tools"] = [
+                    {
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": t.parameters_json_schema,
+                    }
+                    for t in request_context.model_request_parameters.function_tools
+                ]
+                for message in messages[:-1]:
+                    trace.history.extend(visible_parts(message))
+            # The worker already captured each original prompt and JSON correction.
+            # Later steps add tool returns, possibly with a separate image prompt.
+            if ctx.run_step > 1:
+                trace.events.extend(visible_parts(messages[-1]))
+            trace.event("request", ctx.run_step)
+    return request_context
+
+
+async def after_request(ctx, *, request_context, response):
+    trace = active()
+    if trace:
+        with recording():
+            trace.events.extend(visible_parts(response))
+            trace.event(
+                "usage",
+                {
+                    k: getattr(response.usage, k)
+                    for k in (
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_tokens",
+                        "cache_write_tokens",
+                    )
+                },
+            )
+            if response.finish_reason:
+                trace.event("stop", response.finish_reason)
+    return response
 
 
 def on_tool_error(ctx, *, call, tool_def, args, error):
@@ -51,7 +127,13 @@ class Backend:
         self.chat = Agent(
             self.model,
             instructions=app.system,
-            capabilities=[Hooks(tool_execute_error=on_tool_error)],
+            capabilities=[
+                Hooks(
+                    before_model_request=before_request,
+                    after_model_request=after_request,
+                    tool_execute_error=on_tool_error,
+                )
+            ],
             tools=[
                 (
                     with_preview(REGISTRY[k])

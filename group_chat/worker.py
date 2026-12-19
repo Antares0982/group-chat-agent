@@ -19,6 +19,7 @@ from .protocol import reply
 from .stickers import load_stickers
 from .store import encode
 from .tools import Tools, current
+from .transcript import Transcript, recording
 
 LOG = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ class Worker:
         ).Backend(self)
         self.active = None
         self.task = None
+        self.job_timeout = None
         self.reminder = None
         self.visible = False
 
@@ -148,6 +150,7 @@ class Worker:
         env = Tools(self.agent, self.work, self.state, self.client, batch["id"])
         lease = current.set(env)
         status = "failed"
+        timed_out = False
         try:
             if not await self.client.call("begin", batch=batch["id"]):
                 return
@@ -155,13 +158,16 @@ class Worker:
                 await self.backend.prepare()
             snap = self.snapshot()
             text = encode({"messages": batch["messages"], "background": []})
+            injection = "retained"
             if self.state.get("snapshot") != snap:
                 if hasattr(self.backend, "snapshot"):
                     await self.backend.snapshot(snap)
+                    injection = "developer"
                 else:
                     text = "应用快照（替换上次快照）：" + snap + "\n" + text
+                    injection = "inline"
             imgs = []
-            ids = set()
+            ids = []
             for m in batch["messages"]:
                 for b in [m, m.get("reply")]:
                     if not isinstance(b, dict):
@@ -185,13 +191,22 @@ class Worker:
                         except Exception:
                             continue
                         imgs.append(pr)
-                        ids.add(mid)
+                        ids.append(mid)
                         text += "\n附图 " + str(len(imgs)) + "：" + mid
+            with recording():
+                env.transcript = Transcript(self, batch, snap, injection)
+            trace = env.transcript
             for attempt in range(3):
                 generation = self.state.get("compact_generation", 0)
+                if trace:
+                    trace.prompt(text, imgs, ids)
                 try:
                     raw = await self.backend.ask(text, imgs)
-                except GenerationFailed:
+                except GenerationFailed as err:
+                    if trace:
+                        trace.error(err)
+                        trace.save("failed")
+                        env.transcript = None
                     # Tools may have taken effect. Never replay this batch.
                     LOG.warning(
                         "generation failed agent=%s batch=%s attempting handoff",
@@ -200,6 +215,8 @@ class Worker:
                     )
                     await self.rotate(recovery=True)
                     return
+                if trace:
+                    trace.reply(raw)
                 if attempt == 0 and generation == self.state.get(
                     "compact_generation", 0
                 ):
@@ -209,14 +226,22 @@ class Worker:
                             "INSERT OR IGNORE INTO seen VALUES(?)", [(i,) for i in ids]
                         )
                 try:
-                    await self.deliver(raw)
+                    sent = await self.deliver(raw)
                 except (ValueError, KeyError, TypeError) as err:
+                    if trace:
+                        trace.event("invalid", str(err))
                     if attempt == 2:
                         await self.notice("agent 回复解析失败")
                         raise
                     text = "应用纠错：" + str(err) + "。仅修正 JSON，不要重复工具操作。"
                     imgs = []
                 else:
+                    if trace:
+                        trace.data["delivery"] = (
+                            "sent"
+                            if sent or self.visible or env.deliveries
+                            else "silent"
+                        )
                     status = "completed"
                     break
             LOG.info(
@@ -228,16 +253,18 @@ class Worker:
             if hasattr(self.backend, "record"):
                 self.backend.record(batch["messages"], raw)
             self.state.put("turn_count", self.state.get("turn_count", 0) + 1)
-            transcript = self.state.root / "latest-transcript.md"
-            temporary = transcript.with_suffix(".tmp")
-            temporary.write_text(
-                "# 最近群聊轮次\n\n" + encode(batch["messages"]) + "\n\n" + raw + "\n"
-            )
-            temporary.replace(transcript)
         except asyncio.CancelledError:
             status = "canceled"
+            timed_out = self.job_timeout is not None and self.job_timeout.expired()
+            raise
+        except Exception as err:
+            timed_out = isinstance(err, TimeoutError)
+            if env.transcript:
+                env.transcript.error(err)
             raise
         finally:
+            if env.transcript:
+                env.transcript.save("timeout" if timed_out else status)
             current.reset(lease)
             if self.reminder:
                 self.reminder.cancel()
@@ -425,7 +452,7 @@ class Worker:
 
     async def guarded(self, job, timeout):
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as self.job_timeout:
                 await job
         except Exception as err:
             LOG.warning(
@@ -433,6 +460,8 @@ class Worker:
                 self.agent.code,
                 type(err).__name__,
             )
+        finally:
+            self.job_timeout = None
 
     async def run(self):
         await self.backend.start()
