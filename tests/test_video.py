@@ -198,7 +198,7 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
             calls[-1]["params"]["arguments"], {"video_id": "vid_1234", "at": "00:30"}
         )
 
-    def test_video_service_modules_parse_under_python_313(self):
+    def test_video_service_modules_parse_under_python_314(self):
         root = Path(__file__).resolve().parents[1] / "group_chat"
         pending = ["__init__.py", "video_service.py"]
         seen = set()
@@ -211,7 +211,7 @@ class VideoTests(unittest.IsolatedAsyncioTestCase):
             tree = ast.parse(
                 path.read_text(encoding="utf-8"),
                 filename=str(path),
-                feature_version=(3, 13),
+                feature_version=(3, 14),
             )
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:

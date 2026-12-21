@@ -32,6 +32,6 @@
       packages = forLinux (system: {
         default = import ./nix/package.nix { inherit inputs system; };
       });
-      nixosModules.default = import ./nix/module.nix self;
+      nixosModules.default = import ./nix/module.nix { inherit self nixpkgs; };
     };
 }

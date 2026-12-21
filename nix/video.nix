@@ -1,3 +1,4 @@
+{ nixpkgs }:
 {
   config,
   lib,
@@ -6,8 +7,9 @@
 }:
 let
   cfg = config.services.group-chat-agent;
+  flakePkgs = nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
   state = "/var/lib/group-chat-video";
-  python = pkgs.python313;
+  python = flakePkgs.python314;
   p = python.pkgs;
   video2agent = p.buildPythonPackage {
     pname = "video2agent";

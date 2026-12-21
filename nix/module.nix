@@ -1,4 +1,4 @@
-self:
+{ self, nixpkgs }:
 {
   config,
   lib,
@@ -7,6 +7,7 @@ self:
 }:
 let
   cfg = config.services.group-chat-agent;
+  flakePkgs = nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
   app = cfg.package;
   codes = [
     "gpt"
@@ -40,7 +41,7 @@ let
       gnused
       ripgrep
       git
-      (python313.withPackages (p: [ p.pillow ]))
+      (flakePkgs.python314.withPackages (p: [ p.pillow ]))
     ];
   };
   closure = pkgs.closureInfo { rootPaths = [ runtime ]; };
@@ -179,7 +180,7 @@ let
 in
 {
   imports = [
-    ./video.nix
+    (import ./video.nix { inherit nixpkgs; })
     ./agy.nix
   ];
   options.services.group-chat-agent = {
