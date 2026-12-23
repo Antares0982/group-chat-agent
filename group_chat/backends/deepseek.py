@@ -5,6 +5,7 @@ from functools import wraps
 
 from pydantic_ai import Agent, BinaryContent, ModelMessagesTypeAdapter, ToolFailed
 from pydantic_ai.capabilities import Hooks
+from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models.deepseek import DeepSeekChatModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 from pydantic_ai.usage import UsageLimits
@@ -15,6 +16,35 @@ from ..transcript import active, image_info, recording
 
 LOG = logging.getLogger(__name__)
 IMAGE_TOOLS = {"view_image", "video_ingest", "video_digest", "video_frames"}
+CORRECTION = "应用纠错："
+CHAT_FORMAT = """
+每次最终回答都只能包含一个 JSON 对象，包括调用工具后的回答。把发言写在 text 字段内，禁止在对象外写正文、解释或 Markdown 代码围栏。
+发言示例：{"text":"我也这么想。","sticker":"平静"}
+引用时额外填写 reply，值为可见消息 ID 的字符串。只发表情时将 text 设为 null 并填写有效的 sticker。沉默时用 {"text":null}。"""
+
+
+def chat_history(messages):
+    # Show the bad answer to its own correction request, but don't teach later
+    # turns to emit plain text and wait for a second request to format it.
+    history = []
+    for i, message in enumerate(messages):
+        if (
+            0 < i < len(messages) - 1
+            and isinstance(message, ModelRequest)
+            and len(message.parts) == 1
+            and isinstance(message.parts[0], UserPromptPart)
+            and isinstance(messages[i - 1], ModelResponse)
+            and not messages[i - 1].tool_calls
+            and isinstance(messages[i + 1], ModelResponse)
+        ):
+            content = message.parts[0].content
+            if isinstance(content, list) and len(content) == 1:
+                content = content[0]
+            if isinstance(content, str) and content.startswith(CORRECTION):
+                history.pop()
+                continue
+        history.append(message)
+    return history
 
 
 def visible_parts(message):
@@ -46,12 +76,14 @@ def visible_parts(message):
 
 
 async def before_request(ctx, request_context):
+    request_context.messages = chat_history(request_context.messages)
     trace = active()
     if trace:
         with recording():
             messages = request_context.messages
             if not trace.session:
                 trace.session = current.get().state.get("session")
+                trace.data["system"] = messages[-1].instructions or trace.data["system"]
                 trace.data["tools"] = [
                     {
                         "name": t.name,
@@ -123,15 +155,13 @@ class Backend:
         self.app = app
         provider = DeepSeekProvider(api_key=credential("model").read_text().strip())
         self.model = DeepSeekChatModel(app.agent.model, provider=provider)
-        settings = {
-            "extra_body": {
-                "thinking": {"type": "enabled"},
-                "reasoning_effort": app.agent.effort,
-            }
+        body = {
+            "thinking": {"type": "enabled"},
+            "reasoning_effort": app.agent.effort,
         }
         self.chat = Agent(
             self.model,
-            instructions=app.system,
+            instructions=app.system + CHAT_FORMAT,
             capabilities=[
                 Hooks(
                     before_model_request=before_request,
@@ -144,10 +174,12 @@ class Backend:
                 for k in app.agent.tools
                 if k in REGISTRY
             ],
-            model_settings=settings,
+            model_settings={
+                "extra_body": {**body, "response_format": {"type": "json_object"}}
+            },
         )
         self.internal = Agent(
-            self.model, instructions=app.system, model_settings=settings
+            self.model, instructions=app.system, model_settings={"extra_body": body}
         )
         self.app.state.db.execute(
             "CREATE TABLE IF NOT EXISTS deepseek_history(sid TEXT PRIMARY KEY,messages BLOB)"
@@ -189,9 +221,11 @@ class Backend:
                 for p in images
             ],
         ]
+        correction = not maintenance and text.startswith(CORRECTION)
         result = await (self.internal if maintenance else self.chat).run(
             prompt,
             message_history=self.history(sid),
+            model_settings={"tool_choice": "none"} if correction else None,
             usage_limits=UsageLimits(request_limit=20),
         )
         usage = result.usage
@@ -213,8 +247,6 @@ class Backend:
         summary = await self.ask(
             "压缩当前聊天上下文。只保留事实、归属和未完成事项。", maintenance=True
         )
-        from pydantic_ai.messages import ModelRequest, UserPromptPart
-
         self.save(
             sid,
             [

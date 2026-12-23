@@ -113,6 +113,10 @@ class ToolFailure(IsolatedAsyncioTestCase):
 
     async def test_deepseek_continues_after_fetch_error(self):
         async def model(messages, info):
+            self.assertEqual(
+                info.model_settings["extra_body"]["response_format"],
+                {"type": "json_object"},
+            )
             last = messages[-1].parts[-1]
             if isinstance(last, ToolReturnPart):
                 self.assertEqual(last.tool_name, "fetch_url")
@@ -143,6 +147,43 @@ class ToolFailure(IsolatedAsyncioTestCase):
             self.assertNotIn("test-only", str(trace))
             await worker.turn({"id": "next", "required": True, "messages": []})
             self.assertIn(ANSWER, str(self.transcript()["history"]))
+
+    async def test_deepseek_correction_is_not_a_future_example(self):
+        calls = []
+
+        async def model(messages, info):
+            calls.append((messages, info))
+            return ModelResponse(parts=[TextPart(next(outputs))])
+
+        outputs = iter(["bad output", "   ", ANSWER, '{"text":null}', "摘要"])
+        with (
+            patch.object(deepseek, "DeepSeekProvider"),
+            patch.object(
+                deepseek, "DeepSeekChatModel", return_value=FunctionModel(model)
+            ),
+        ):
+            worker = self.worker("deepseek")
+            await worker.turn({"id": "first", "required": True, "messages": []})
+            await worker.turn({"id": "next", "required": False, "messages": []})
+            self.assertTrue(await worker.backend.compact())
+
+        self.assertEqual(len(calls), 5)
+        for _, info in calls[:4]:
+            self.assertEqual(
+                info.model_settings["extra_body"]["response_format"],
+                {"type": "json_object"},
+            )
+            self.assertIn('{"text":null}', info.instructions)
+        self.assertIn("bad output", str(calls[1][0]))
+        for _, info in calls[1:3]:
+            self.assertEqual(info.model_settings["tool_choice"], "none")
+        history = str(calls[3][0])
+        self.assertIn(ANSWER, history)
+        self.assertNotIn("bad output", history)
+        self.assertNotIn("应用纠错", history)
+        self.assertNotIn("response_format", calls[-1][1].model_settings["extra_body"])
+        sends = [c for c in self.client.call.await_args_list if c.args == ("send",)]
+        self.assertEqual(len(sends), 1)
 
     async def test_cancel_during_gemini_tool_stops_the_turn(self):
         worker = await self.gemini()
