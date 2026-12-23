@@ -54,7 +54,7 @@ def has_chat_content(segments):
 class Router:
     def __init__(self, cfg, store, bot, root):
         self.cfg, self.store, self.bot = cfg, store, bot
-        self.media = Media(root / "media", store, bot, cfg.moderation)
+        self.media = Media(root / "media", store, bot, cfg.moderation, self.read_forward)
         self.online = {}
         self.transports = {}
         self.queue = asyncio.Queue()

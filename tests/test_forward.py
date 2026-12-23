@@ -14,7 +14,7 @@ from group_chat import tools
 from group_chat.client import Client
 from group_chat.config import Config
 from group_chat.gateway import Gateway
-from group_chat.napcat import OneBot
+from group_chat.napcat import ImageLinkRejected, OneBot
 from group_chat.store import Store
 from group_chat.worker import State, Worker
 
@@ -487,3 +487,47 @@ class ForwardSupport(IsolatedAsyncioTestCase):
             self.assertRaisesRegex(ValueError, "non-public"),
         ):
             await bot.image(None, fallback_url=url)
+
+    async def test_expired_forward_links_refresh_once_by_media_id(self):
+        await self.send_forward_event("42", {"id": "original"})
+        batch = self.store.claim("a", 120)
+        self.assertTrue(self.store.begin("a", batch["id"]))
+        fid = batch["messages"][0]["content"][0]["forward"]
+        prefix = "https://multimedia.nt.qq.com.cn/download?"
+
+        def nodes(names, key):
+            return [
+                {
+                    "message": [
+                        {
+                            "type": "image",
+                            "data": {"file": name, "url": prefix + name + key},
+                        }
+                        for name in names
+                    ]
+                }
+            ]
+
+        self.bot.forward.side_effect = [nodes("ab", "old"), nodes("ba", "new")]
+        result = await self.gateway.read_forward("a", fid)
+        mids = [item["media"] for item in result["messages"][0]["content"]]
+        images = {name: png_bytes(color) for name, color in zip("ab", ["red", "blue"])}
+        both_started = asyncio.Barrier(2)
+
+        async def download(url):
+            if url.endswith("old"):
+                await both_started.wait()
+                raise ImageLinkRejected("expired")
+            return images[url.removeprefix(prefix).removesuffix("new")]
+
+        bot = OneBot(self.cfg)
+        bot._download_image_url = download
+        self.gateway.media.bot = bot
+        self.gateway.media.classify = AsyncMock(return_value=False)
+        async with asyncio.timeout(3):
+            results = await asyncio.gather(
+                *(self.gateway.media.read("a", mid) for mid in mids)
+            )
+        self.assertEqual(results, list(images.values()))
+        self.assertEqual(self.bot.forward.await_count, 2)
+        self.assertEqual(self.gateway.media.classify.await_count, 2)

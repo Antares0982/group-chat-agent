@@ -19,6 +19,10 @@ IMAGE_LIMIT = 10 * 1024 * 1024
 QQ_IMAGE_URLS = ("https://multimedia.nt.qq.com.cn/", "https://multimedia.nt.qq.com/")
 
 
+class ImageLinkRejected(ValueError):
+    """QQ may have expired the download key in a stored forward."""
+
+
 class PublicResolver(AbstractResolver):
     async def resolve(self, host, port=0, family=socket.AF_INET) -> list[ResolveResult]:
         records = await asyncio.get_running_loop().getaddrinfo(
@@ -126,6 +130,8 @@ class OneBot:
             ) as client,
             client.get(url, allow_redirects=False) as response,
         ):
+            if response.status in (400, 401, 403) and url.startswith(QQ_IMAGE_URLS):
+                raise ImageLinkRejected("QQ image link rejected")
             if response.status != 200:
                 raise ValueError("Image download failed")
             data = bytearray()
@@ -141,6 +147,8 @@ class OneBot:
         if file and fallback_url and fallback_url.startswith(QQ_IMAGE_URLS):
             try:
                 return checked_image(await self._download_image_url(fallback_url))
+            except ImageLinkRejected:
+                raise
             except (ValueError, aiohttp.ClientError, TimeoutError):
                 fallback_url = None
         if file:

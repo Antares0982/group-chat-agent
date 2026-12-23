@@ -57,7 +57,7 @@ Per-member direct-trigger throttling applies to every sender except `admin`. The
 
 QQ forwarded messages stay collapsed in group history and expose a forward ID. `view_forward` and `view_image` are enabled for all agents by default unless overridden under `[tools]`. Calling `view_forward` expands the forwarded chat (and nested forwards up to depth 3) as JSON without auto-attaching images; agents can inspect any forwarded image via `view_image`, which still runs through the moderation pipeline on demand.
 
-For forwarded images, the gateway tries QQ's HTTPS links on `multimedia.nt.qq.com.cn` and `multimedia.nt.qq.com` before asking NapCat for the file. If your DNS proxy uses fake IPs, exempt these two hosts so the gateway sees public addresses. The downloader rejects non-public addresses and redirects.
+For forwarded images, the gateway tries QQ's HTTPS links on `multimedia.nt.qq.com.cn` and `multimedia.nt.qq.com` before asking NapCat for the file. If QQ rejects an expired link, the gateway reopens the visible forward once and looks up the same image ID. If your DNS proxy uses fake IPs, exempt these two hosts so the gateway sees public addresses. The downloader rejects non-public addresses and redirects.
 
 For a local handoff, send `SIGUSR1` to the worker's main process (for example, `systemctl kill --kill-whom=main --signal=SIGUSR1 group-chat-gemini.service`). The worker finishes its current task, saves the handoff summary, and opens a fresh session on its next turn. Completion is recorded in the service journal.
 

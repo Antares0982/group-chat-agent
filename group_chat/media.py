@@ -9,6 +9,7 @@ import aiohttp
 from PIL import Image
 from image_assets import image_format
 from .compression import compress_bytes
+from .napcat import ImageLinkRejected
 
 LOG = logging.getLogger(__name__)
 
@@ -30,12 +31,13 @@ def image_preview(data):
 
 
 class Media:
-    def __init__(self, root, store, bot, url):
+    def __init__(self, root, store, bot, url, read_forward=None):
         self.root = root
         self.root.mkdir(exist_ok=True)
         self.db = store.db
         self.bot = bot
         self.url = url
+        self.read_forward = read_forward
         self._locks = {}
 
     @contextlib.asynccontextmanager
@@ -175,7 +177,7 @@ class Media:
 
         def visible_forward():
             return self.db.execute(
-                "SELECT fm.file, fm.url, fm.kind FROM forward_media fm JOIN audience a USING(seq) JOIN events e USING(seq) WHERE fm.id=? AND a.code=? AND e.system=0 ORDER BY fm.seq DESC LIMIT 1",
+                "SELECT fm.seq, fm.file, fm.url, fm.kind FROM forward_media fm JOIN audience a USING(seq) JOIN events e USING(seq) WHERE fm.id=? AND a.code=? AND e.system=0 ORDER BY fm.seq DESC LIMIT 1",
                 (mid, code),
             ).fetchone()
 
@@ -208,9 +210,31 @@ class Media:
         fwd = visible_forward()
         if not fwd:
             raise ValueError("Image unavailable")
-        blocked = await self.receive(
-            fwd["file"], fwd["kind"], mid, fallback_url=fwd["url"]
-        )
+        try:
+            blocked = await self.receive(
+                fwd["file"], fwd["kind"], mid, fallback_url=fwd["url"]
+            )
+        except ImageLinkRejected:
+            # One re-expansion refreshes the signed URLs of sibling images too.
+            # Resolve the same visible media ID again, never a positional match.
+            async with self._lock(("forward", fwd["seq"])):
+                fresh = visible_forward()
+                if self.read_forward and fresh and fresh["url"] == fwd["url"]:
+                    sources = self.db.execute(
+                        "SELECT id FROM event_forwards WHERE seq=?", (fwd["seq"],)
+                    ).fetchall()
+                    for source in sources:
+                        with contextlib.suppress(ValueError, RuntimeError, OSError):
+                            await self.read_forward(code, source["id"])
+                        fresh = visible_forward()
+                        if not fresh or fresh["url"] != fwd["url"]:
+                            break
+            if not fresh:
+                raise ValueError("Image unavailable") from None
+            url = fresh["url"] if fresh["url"] != fwd["url"] else None
+            blocked = await self.receive(
+                fresh["file"], fresh["kind"], mid, fallback_url=url
+            )
         if blocked:
             raise ValueError("图片未通过内容审核")
         if not visible_forward():
