@@ -7,8 +7,10 @@ import signal
 import socket
 import struct
 
-from aiohttp import web, WSMsgType
+from aiohttp import WSMsgType, web
+
 from image_assets import image_format
+
 from .config import Config, state_dir
 from .napcat import OneBot
 from .protocol import chunks, text_parts
@@ -18,6 +20,15 @@ from .store import Store
 
 LOG = logging.getLogger(__name__)
 MAX_FRAME = 48 * 1024**2
+MAX_PENDING = 32
+
+
+async def send_reply(ws, reply):
+    if not ws.closed:
+        try:
+            await ws.send_json(reply)
+        except ConnectionError:
+            await ws.close()
 
 
 class Gateway(Router):
@@ -111,9 +122,29 @@ class Gateway(Router):
             return receipts
         raise ValueError("Unknown operation")
 
-    async def connection(self, req):
-        import json
+    async def _respond(self, ws, code, obj, gate):
+        async with gate:
+            if ws.closed:
+                return
+            try:
+                result = await self.rpc(code, obj["action"], obj.get("params", {}))
+                reply = {"id": obj["id"], "result": result}
+            except Exception as err:  # noqa: BLE001 - isolate each RPC from its peers
+                LOG.warning(
+                    "gateway action=%s agent=%s failed=%s",
+                    obj.get("action"),
+                    code,
+                    type(err).__name__,
+                )
+                reply = {
+                    "id": obj["id"],
+                    "error": str(err)
+                    if isinstance(err, ValueError)
+                    else type(err).__name__,
+                }
+            await send_reply(ws, reply)
 
+    async def connection(self, req):
         code = req.match_info["code"]
         if code not in self.cfg.agents:
             raise web.HTTPNotFound()
@@ -130,29 +161,30 @@ class Gateway(Router):
         self.online[code] = ws
         self.transports[code] = req.transport
         LOG.info("worker connected agent=%s", code)
+        ordered = asyncio.Lock()
+        pending = {}
         try:
-            async for msg in ws:
-                if msg.type != WSMsgType.TEXT:
-                    break
-                obj = json.loads(msg.data)
-                try:
-                    value = await self.rpc(code, obj["action"], obj.get("params", {}))
-                    await ws.send_json({"id": obj["id"], "result": value})
-                except Exception as err:
-                    LOG.warning(
-                        "gateway action=%s agent=%s failed=%s",
-                        obj.get("action"),
-                        code,
-                        type(err).__name__,
+            # aiohttp answers pings only while receiving. Keep reading even when
+            # NapCat or moderation is slow, and serialize state changes per worker.
+            async with asyncio.TaskGroup() as tasks:
+                async for msg in ws:
+                    if msg.type != WSMsgType.TEXT:
+                        break
+                    obj = msg.json()
+                    if len(pending) >= MAX_PENDING:
+                        await send_reply(ws, {"id": obj["id"], "error": "Gateway busy"})
+                        continue
+                    action = obj["action"]
+                    gate = (
+                        self._media_sem if action in ("media", "forward") else ordered
                     )
-                    await ws.send_json(
-                        {
-                            "id": obj["id"],
-                            "error": str(err)
-                            if isinstance(err, ValueError)
-                            else type(err).__name__,
-                        }
-                    )
+                    task = tasks.create_task(self._respond(ws, code, obj, gate))
+                    pending[task] = action
+                    task.add_done_callback(pending.pop)
+                # Let an already submitted QQ send record its receipt.
+                for task, action in pending.items():
+                    if action != "send":
+                        task.cancel()
         finally:
             LOG.info("worker disconnected agent=%s", code)
             self.transports.pop(code, None)

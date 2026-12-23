@@ -1,14 +1,17 @@
+import asyncio
 import base64
 import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+from aiohttp import ClientSession, UnixConnector, WSMsgType, web
 from PIL import Image
 
 from group_chat import tools
+from group_chat.client import Client
 from group_chat.config import Config
 from group_chat.gateway import Gateway
 from group_chat.napcat import OneBot
@@ -370,3 +373,117 @@ class ForwardSupport(IsolatedAsyncioTestCase):
         got = await bot.image("missing.png", fallback_url="https://example.com/x.png")
         self.assertEqual(got, data)
         bot._download_image_url.assert_awaited_once_with("https://example.com/x.png")
+
+    async def start_gateway(self):
+        self.gateway.online.clear()
+        pwd = self.enterContext(patch("group_chat.gateway.pwd"))
+        pwd.getpwuid.return_value.pw_name = "group-chat-a"
+        app = web.Application()
+        app.router.add_get("/worker/{code}", self.gateway.connection)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        path = str(self.root / "gateway.sock")
+        await web.UnixSite(runner, path).start()
+        return path
+
+    async def test_slow_forward_image_failure_keeps_worker_connected(self):
+        await self.send_forward_event("40", {"id": "fwd-slow"})
+        batch = self.store.claim("a", 120)
+        self.assertTrue(self.store.begin("a", batch["id"]))
+        fid = batch["messages"][0]["content"][0]["forward"]
+        self.bot.forward.return_value = [
+            {"message": [{"type": "image", "data": {"file": "slow.png"}}]}
+        ]
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_image(file):
+            started.set()
+            await release.wait()
+            raise ValueError("Image download failed")
+
+        self.bot.image.side_effect = slow_image
+        path = await self.start_gateway()
+        async with (
+            ClientSession(connector=UnixConnector(path=path)) as client,
+            client.ws_connect("http://localhost/worker/a", autoping=False) as ws,
+        ):
+            params = {"batch": batch["id"], "id": fid}
+            await ws.send_json({"id": "1", "action": "forward", "params": params})
+            result = (await ws.receive_json(timeout=2))["result"]
+            mid = result["messages"][0]["content"][0]["media"]
+            await ws.send_json(
+                {"id": "2", "action": "media", "params": {**params, "id": mid}}
+            )
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                await ws.ping(b"alive")
+                pong = await ws.receive(timeout=2)
+                self.assertEqual((pong.type, pong.data), (WSMsgType.PONG, b"alive"))
+            finally:
+                release.set()
+            self.assertEqual(
+                await ws.receive_json(timeout=2),
+                {"id": "2", "error": "Image download failed"},
+            )
+            await ws.send_json({"id": "3", "action": "forward", "params": params})
+            self.assertEqual(
+                await ws.receive_json(timeout=2), {"id": "3", "result": result}
+            )
+
+    async def test_concurrent_media_and_disconnect(self):
+        started = asyncio.Event()
+        canceled = asyncio.Event()
+
+        async def read(code, mid):
+            if mid == "slow":
+                started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    canceled.set()
+            return b"fast"
+
+        await self.send_forward_event("41", {"id": "fwd-concurrent"})
+        batch = self.store.claim("a", 120)["id"]
+        self.gateway.media.read = read
+        path = await self.start_gateway()
+        async with asyncio.timeout(3):
+            async with Client(path, "a") as client:
+                self.assertTrue(await client.call("begin", batch=batch))
+                slow = asyncio.create_task(client.call("media", batch=batch, id="slow"))
+                await started.wait()
+                fast = await client.call("media", batch=batch, id="fast")
+                self.assertEqual(base64.b64decode(fast), b"fast")
+                self.assertFalse(slow.done())
+            with self.assertRaises(ConnectionError):
+                await slow
+            await canceled.wait()
+
+    async def test_forward_qq_url_precedes_uncached_filename(self):
+        bot = OneBot(self.cfg)
+        data = png_bytes((0, 0, 255))
+        url = "https://multimedia.nt.qq.com.cn/download?test"
+        bot.call = AsyncMock(return_value={"base64": base64.b64encode(data).decode()})
+        bot._download_image_url = AsyncMock(return_value=data)
+        self.assertEqual(await bot.image("file.png", fallback_url=url), data)
+        bot._download_image_url.assert_awaited_once_with(url)
+        bot.call.assert_not_awaited()
+
+        # An expired link can return an HTML error with a successful HTTP status.
+        bot._download_image_url.return_value = b"<html>expired</html>"
+        self.assertEqual(await bot.image("file.png", fallback_url=url), data)
+        bot.call.assert_awaited_once_with("get_image", {"file": "file.png"})
+
+    async def test_forward_qq_url_still_rejects_non_public_dns(self):
+        bot = OneBot(self.cfg)
+        url = "https://multimedia.nt.qq.com.cn/download?test"
+        records = [(2, 1, 6, "", ("198.18.0.8", 443))]
+        with (
+            patch.object(
+                asyncio.get_running_loop(), "getaddrinfo", return_value=records
+            ),
+            self.assertRaisesRegex(ValueError, "non-public"),
+        ):
+            await bot.image(None, fallback_url=url)
