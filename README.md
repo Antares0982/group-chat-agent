@@ -43,7 +43,7 @@ Ordinary malformed replies still go through JSON correction.
 
 ### Group behavior
 
-The QQ gateway sends one message at a time and waits one second after its receipt before sending the next. Text and ordinary images carry the configured sender name. Stickers keep their author and reply attribution in the gateway ledger.
+The QQ gateway sends one message at a time and waits one second after its receipt before sending the next. Text and ordinary images carry the configured sender name. Stickers keep their author and reply attribution in the gateway ledger. Messages blocked by image moderation stay in visible history as `[消息审核不通过]` with low priority (`priority = 0`, no chain reset) so they preserve context without triggering agents on their own.
 
 Enable `services.group-chat-agent.video.enable` and grant the four video tools in the TOML configuration to let workers inspect Bilibili links and QQ share cards. The Video2Agent service shares one local library across workers, reads available subtitles and runs SenseVoice locally for speech recognition. Poll a pending `video_ingest` with its job ID. Once ready, it includes timestamped transcript text, scene cuts and chronological sheets of up to 12 frames each, shown once per video per turn. Short clips sample once per second. Above 96 seconds, sampling combines timeline coverage and scene changes, with up to 96 frames through three minutes and 120 for longer videos.
 

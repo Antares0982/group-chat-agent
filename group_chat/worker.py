@@ -303,7 +303,7 @@ class Worker:
         except GenerationFailed:
             # This request was itself a handoff. Do not recurse into recovery.
             summary = ""
-        except (InvalidMaintenanceReply, ConnectionError, TimeoutError):
+        except InvalidMaintenanceReply, ConnectionError, TimeoutError:
             if not recovery:
                 raise
             summary = ""

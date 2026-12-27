@@ -79,7 +79,7 @@ def parse(text, agent):
             or not isinstance(data["events"][-1]["value"], str)
         ):
             raise ValueError
-    except (TypeError, KeyError, ValueError, RecursionError):
+    except TypeError, KeyError, ValueError, RecursionError:
         raise ValueError("记录不完整、角色不符或格式过旧，请检查 worker 版本") from None
     return data
 
@@ -132,7 +132,7 @@ def prompt_blocks(text):
             try:
                 yield block(json.loads(line))
                 continue
-            except (ValueError, RecursionError):
+            except ValueError, RecursionError:
                 pass
         yield block(line)
 

@@ -8,6 +8,7 @@ from PIL import Image
 
 from group_chat.config import Config
 from group_chat.gateway import Gateway
+from group_chat.router import MODERATION_BLOCKED
 from group_chat.store import Store
 from group_chat.worker import Worker, State
 
@@ -324,6 +325,84 @@ class GatewayBehavior(IsolatedAsyncioTestCase):
             self.assertEqual([m["id"] for m in batch["messages"]], ["1"])
             gate.set()
             await asyncio.wait_for(self.gateway.queue.join(), 2)
+        finally:
+            ingest.cancel()
+            await asyncio.gather(ingest, return_exceptions=True)
+
+    async def test_blocked_image_in_ingest_preserves_order_and_skips_worker_media(self):
+        self.gateway.media.receive = AsyncMock(return_value=True)
+        ingest = asyncio.create_task(self.gateway.ingest())
+        try:
+            with patch("group_chat.router.time.time", return_value=100.0):
+                self.gateway.receive(
+                    {
+                        "post_type": "message",
+                        "message_type": "group",
+                        "group_id": 123,
+                        "self_id": 99,
+                        "message_id": "10",
+                        "user_id": 42,
+                        "sender": {"nickname": "Alice"},
+                        "message": [
+                            {"type": "image", "data": {"file": "nsfw", "sub_type": 0}}
+                        ],
+                    }
+                )
+            await asyncio.wait_for(self.gateway.queue.join(), 2)
+            # Blocked message alone must not trigger a worker turn.
+            self.assertIsNone(
+                self.store.claim("a", 200.0, has_inflight=self.gateway.has_inflight)
+            )
+            with patch("group_chat.router.time.time", return_value=110.0):
+                self.gateway.receive(
+                    {
+                        "post_type": "message",
+                        "message_type": "group",
+                        "group_id": 123,
+                        "self_id": 99,
+                        "message_id": "11",
+                        "user_id": 43,
+                        "sender": {"nickname": "Bob"},
+                        "message": [{"type": "text", "data": {"text": "图被夹了"}}],
+                    }
+                )
+            await asyncio.wait_for(self.gateway.queue.join(), 2)
+            batch = self.store.claim("a", 130.0, has_inflight=self.gateway.has_inflight)
+            self.assertIsNotNone(batch)
+            self.assertEqual([m["id"] for m in batch["messages"]], ["10", "11"])
+            self.assertEqual(batch["messages"][0]["content"], [MODERATION_BLOCKED])
+            self.assertEqual(batch["messages"][0]["sender"]["name"], "Alice")
+
+            # Worker turn sees the blocked placeholder in history and never fetches media.
+            w = object.__new__(Worker)
+            w.cfg = self.cfg
+            w.agent = self.cfg.agents["a"]
+            w.work = self.root / "work-a"
+            w.work.mkdir()
+            w.state = State(self.root)
+            self.addCleanup(w.state.db.close)
+            w.group_prompt = ""
+            w.system = "test"
+            w.stickers = {"平静": None}
+            w.client = AsyncMock()
+            w.client.call.side_effect = lambda action, **p: (
+                True if action == "begin" else None
+            )
+            w.backend = AsyncMock(spec=["ask"])
+            w.backend.ask = AsyncMock(
+                return_value='{"text":null,"sticker":"平静","reply":null}'
+            )
+            w.active = None
+            w.reminder = None
+            w.visible = False
+            await w.turn(batch)
+            ask_text, ask_imgs = w.backend.ask.await_args.args
+            self.assertEqual(ask_imgs, [])
+            self.assertIn(MODERATION_BLOCKED, ask_text)
+            self.assertNotIn(
+                "media",
+                [call.args[0] for call in w.client.call.await_args_list],
+            )
         finally:
             ingest.cancel()
             await asyncio.gather(ingest, return_exceptions=True)

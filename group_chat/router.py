@@ -18,6 +18,7 @@ from .store import encode
 LOG = logging.getLogger(__name__)
 MAX_FORWARD_DEPTH = 3
 FORWARD_DEPTH_EXCEEDED = "嵌套过深无法显示"
+MODERATION_BLOCKED = "[消息审核不通过]"
 MEDIA_CONCURRENCY = 5
 
 
@@ -54,7 +55,9 @@ def has_chat_content(segments):
 class Router:
     def __init__(self, cfg, store, bot, root):
         self.cfg, self.store, self.bot = cfg, store, bot
-        self.media = Media(root / "media", store, bot, cfg.moderation, self.read_forward)
+        self.media = Media(
+            root / "media", store, bot, cfg.moderation, self.read_forward
+        )
         self.online = {}
         self.transports = {}
         self.queue = asyncio.Queue()
@@ -505,7 +508,7 @@ class Router:
                 else:
                     try:
                         member = await self.member(target)
-                    except (ValueError, RuntimeError, ConnectionError):
+                    except ValueError, RuntimeError, ConnectionError:
                         member = {}
                     val = {
                         "mention": {
@@ -573,11 +576,16 @@ class Router:
                 raise
             if blocked:
                 self.media.quarantine([i for _, k, i in assets if k == "image"])
+                body["content"] = [MODERATION_BLOCKED]
+                audience = {
+                    code: 0 for code, p in peers.items() if self.online.get(code) is p
+                }
                 self.store.record(
-                    {"id": mid, "content": ["[不可见消息]"]},
-                    {},
+                    body,
+                    audience,
                     human=True,
-                    system=True,
+                    can_reset=False,
+                    received=arrived,
                 )
                 await self.reaction(mid, 479)
                 return

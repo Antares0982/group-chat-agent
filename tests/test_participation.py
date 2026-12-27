@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
@@ -6,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from group_chat.config import Config
 from group_chat.gateway import Gateway
+from group_chat.router import MODERATION_BLOCKED
 from group_chat.store import Store
 
 
@@ -70,7 +72,21 @@ class Participation(IsolatedAsyncioTestCase):
         self.gw.media.receive = AsyncMock(return_value=True)
         await self.incoming("1", [sticker, face, {"type": "record", "data": {}}])
         await self.incoming("2", [text, image, image, sticker])
-        self.assertTrue(self.store.event("2")["system"])
+        blocked_row = self.store.event("2")
+        self.assertEqual(blocked_row["system"], 0)
+        self.assertEqual(
+            json.loads(blocked_row["body"])["content"], [MODERATION_BLOCKED]
+        )
+        self.assertEqual(
+            dict(
+                self.store.db.execute(
+                    "SELECT code,priority FROM audience WHERE seq=?",
+                    (blocked_row["seq"],),
+                )
+            ),
+            {"a": 0, "b": 0},
+        )
+        self.assertIsNone(self.store.claim("a", 200))
         await self.incoming("3", [text, sticker])
         await self.incoming("3", [text])
         await self.incoming("4", [{"type": "text", "data": {"text": "/help a"}}])

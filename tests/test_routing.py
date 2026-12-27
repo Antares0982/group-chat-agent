@@ -1,9 +1,10 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 from group_chat.config import Config
-from group_chat.router import Router
+from group_chat.router import MODERATION_BLOCKED, Router
 from group_chat.store import Store
 from group_chat.protocol import text_parts, command
 
@@ -129,6 +130,144 @@ class Routing(IsolatedAsyncioTestCase):
         self.assertIsNone(command("/prompt b set x", None, self.cfg.agents))
         self.assertEqual(command("/model b", None, self.cfg.agents), ("b", "/model"))
 
+    async def test_moderation_blocked_message_is_low_priority_context(self):
+        # Seed an agent message so we can also test replying to an agent with a blocked image.
+        self.store.record(
+            {
+                "id": "agent-1",
+                "sender": {"kind": "agent", "code": "a", "name": "a"},
+                "content": ["earlier"],
+            },
+            {c: 0 for c in "abc"},
+            human=False,
+            received=10,
+        )
+        with self.store.db:
+            self.store.db.execute("UPDATE audience SET used=1")
+            self.store.db.execute("UPDATE chain SET hops=3")
+
+        # Agent c is offline when the blocked message arrives.
+        self.r.online.pop("c")
+        self.r.media.receive = AsyncMock(return_value=True)
+        await self.human(
+            100,
+            [
+                {"type": "reply", "data": {"id": "agent-1"}},
+                {"type": "at", "data": {"qq": "222"}},
+                {"type": "text", "data": {"text": "secret caption"}},
+                {"type": "image", "data": {"file": "bad-1", "sub_type": 0}},
+                {"type": "forward", "data": {"id": "fwd-secret"}},
+            ],
+        )
+
+        # Reaction 479 is sent; classifier is skipped; chain hops are not reset.
+        self.r.reaction.assert_awaited_once_with("100", 479)
+        self.r.classify.assert_not_awaited()
+        self.assertEqual(
+            self.store.db.execute("SELECT hops FROM chain").fetchone()[0], 3
+        )
+
+        row = self.store.event("100")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["system"], 0)
+        body = json.loads(row["body"])
+        self.assertEqual(body["id"], "100")
+        self.assertEqual(body["sender"], {"kind": "user", "id": "7", "name": "caller"})
+        self.assertEqual(body["reply"], "agent-1")
+        self.assertEqual(body["content"], [MODERATION_BLOCKED])
+        self.assertNotIn("secret caption", row["body"])
+        self.assertNotIn("222", row["body"])
+        self.assertEqual(
+            dict(
+                self.store.db.execute(
+                    "SELECT code,priority FROM audience WHERE seq=?", (row["seq"],)
+                )
+            ),
+            {"a": 0, "b": 0},
+        )
+        # No media or forward grants are attached to the blocked event.
+        self.assertEqual(
+            self.store.db.execute(
+                "SELECT count(*) FROM event_media WHERE seq=?", (row["seq"],)
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.store.db.execute(
+                "SELECT count(*) FROM event_forwards WHERE seq=?", (row["seq"],)
+            ).fetchone()[0],
+            0,
+        )
+        # Blocked image is quarantined in media table.
+        self.assertEqual(
+            self.store.db.execute("SELECT blocked FROM media").fetchall()[0][0], 1
+        )
+        # Cadence is not updated by low-priority blocked messages.
+        self.assertEqual(
+            self.store.db.execute(
+                "SELECT last_arrival FROM cadence WHERE code='a'"
+            ).fetchone()[0],
+            0,
+        )
+        # Single (or multiple) blocked messages alone never trigger an agent.
+        self.assertIsNone(self.store.claim("a", 100))
+        self.assertIsNone(self.store.claim("b", 100))
+        await self.human(
+            101,
+            [{"type": "image", "data": {"file": "bad-2", "sub_type": 0}}],
+        )
+        self.assertIsNone(self.store.claim("a", 200))
+
+        # Agent c reconnects; a follow-up message quoting the blocked message triggers agents.
+        self.r.online["c"] = object()
+        await self.human(
+            102,
+            [
+                {"type": "reply", "data": {"id": "100"}},
+                {"type": "text", "data": {"text": "怎么被屏蔽了"}},
+            ],
+        )
+        # Quoting a blocked user message does not treat it as an agent message.
+        self.assertEqual(
+            dict(
+                self.store.db.execute(
+                    "SELECT code,priority FROM audience WHERE seq=(SELECT seq FROM events WHERE mid='102')"
+                )
+            ),
+            {"a": 1, "b": 1, "c": 1},
+        )
+        with patch("group_chat.store.random.random", return_value=0):
+            batch_a = self.store.claim("a", 200)
+            batch_c = self.store.claim("c", 200)
+        self.assertIsNotNone(batch_a)
+        self.assertEqual([m["id"] for m in batch_a["messages"]], ["100", "101", "102"])
+        self.assertEqual(batch_a["messages"][0]["content"], [MODERATION_BLOCKED])
+        self.assertEqual(batch_a["messages"][0]["reply"]["id"], "agent-1")
+        self.assertEqual(batch_a["messages"][2]["reply"], {"id": "100"})
+        # Agent c was offline during 100/101 so only sees 102 with unavailable reply.
+        self.assertEqual([m["id"] for m in batch_c["messages"]], ["102"])
+        self.assertEqual(
+            batch_c["messages"][0]["reply"], {"id": "100", "unavailable": True}
+        )
+
+        # Once delivered, a later quote expands the blocked message with its placeholder.
+        self.assertTrue(self.store.begin("a", batch_a["id"]))
+        self.store.finish("a", batch_a["id"], "completed")
+        await self.human(
+            103,
+            [
+                {"type": "reply", "data": {"id": "100"}},
+                {"type": "text", "data": {"text": "再看一眼"}},
+            ],
+        )
+        projected = self.store.project("a", self.store.event("103"))
+        self.assertEqual(projected["reply"]["id"], "100")
+        self.assertEqual(projected["reply"]["content"], [MODERATION_BLOCKED])
+        self.assertEqual(
+            projected["reply"]["sender"],
+            {"kind": "user", "id": "7", "name": "caller"},
+        )
+
 
 class DirectTriggerThrottle(IsolatedAsyncioTestCase):
     def make_router(self, db_path, **extra):
@@ -250,7 +389,11 @@ class DirectTriggerThrottle(IsolatedAsyncioTestCase):
             ],
             arrived=70,
         )
-        self.assertTrue(self.store.event("blk1")["system"])
+        blk_row = self.store.event("blk1")
+        self.assertEqual(blk_row["system"], 0)
+        self.assertEqual(self.priorities("blk1"), {"a": 0, "b": 0, "c": 0})
+        self.assertEqual(json.loads(blk_row["body"])["content"], [MODERATION_BLOCKED])
+        self.assertIsNone(self.store.claim("a", 200))
         self.assertEqual(
             tuple(
                 self.store.db.execute(

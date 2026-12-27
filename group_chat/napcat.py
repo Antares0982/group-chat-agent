@@ -149,7 +149,7 @@ class OneBot:
                 return checked_image(await self._download_image_url(fallback_url))
             except ImageLinkRejected:
                 raise
-            except (ValueError, aiohttp.ClientError, TimeoutError):
+            except ValueError, aiohttp.ClientError, TimeoutError:
                 fallback_url = None
         if file:
             try:
@@ -218,7 +218,7 @@ class OneBot:
                                     future.set_result(event)
                             else:
                                 receive(event)
-                except (aiohttp.ClientError, OSError, TimeoutError):
+                except aiohttp.ClientError, OSError, TimeoutError:
                     LOG.warning("NapCat connection lost")
                 finally:
                     self.connected.clear()
