@@ -84,6 +84,9 @@ class Backend:
                     "env": [],
                 }
             )
+            # agy >= 1.5.26 lazy-loads ACP MCP tools via call_mcp_tool by default,
+            # which fails under deny read_file(*) and mcp_group_tools_* permissions.
+            params["_meta"]["antigravity"]["eagerMcpServers"] = ["group_tools"]
         sid = self.state.get("session")
         if sid and self.sid == sid:
             return

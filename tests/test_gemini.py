@@ -253,6 +253,9 @@ class GeminiACP(IsolatedAsyncioTestCase):
         self.assertIn(
             self.worker.system, new["_meta"]["antigravity"]["systemPrompt"]["append"]
         )
+        self.assertEqual(
+            new["_meta"]["antigravity"]["eagerMcpServers"], ["group_tools"]
+        )
         self.assertIn("terminal", new["mcpServers"][0]["args"])
         self.assertNotIn("send_image", new["mcpServers"][0]["args"])
         self.assertEqual(
@@ -262,6 +265,10 @@ class GeminiACP(IsolatedAsyncioTestCase):
         await self.backend.acp.close()
         await self.backend.ask("resume")
         self.assertEqual(self.events("session/resume")[0]["sessionId"], "main")
+        self.assertEqual(
+            self.events("session/resume")[0]["_meta"]["antigravity"]["eagerMcpServers"],
+            ["group_tools"],
+        )
         await self.worker.command("/model alternate")
         await self.backend.ask("next")
         self.assertEqual(
@@ -275,6 +282,10 @@ class GeminiACP(IsolatedAsyncioTestCase):
         self.assertEqual(self.state.get("session"), "main")
         self.assertIsNone(self.state.get("snapshot"))
         self.assertEqual(len(self.events("session/load")), 1)
+        self.assertEqual(
+            self.events("session/load")[0]["_meta"]["antigravity"]["eagerMcpServers"],
+            ["group_tools"],
+        )
 
     async def test_maintenance_uses_separate_tool_free_history(self):
         await self.worker.turn(
@@ -289,6 +300,8 @@ class GeminiACP(IsolatedAsyncioTestCase):
         self.assertEqual(
             [p["mcpServers"] for p in self.events("session/new")[1:]], [[], []]
         )
+        for p in self.events("session/new")[1:]:
+            self.assertNotIn("eagerMcpServers", p["_meta"]["antigravity"])
         for p in self.events("session/prompt")[1:]:
             self.assertEqual(p["sessionId"], "maintenance")
             self.assertIn("可见事实", p["prompt"][0]["text"])
